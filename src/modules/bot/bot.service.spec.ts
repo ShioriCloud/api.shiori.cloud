@@ -6,7 +6,14 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 
 import { DataSource, Repository } from 'typeorm';
 
-import { BotFile, BotSetting, FilePack, FilePackItem } from '../../entities';
+import {
+  BotFile,
+  BotFileDownloadEvent,
+  BotSetting,
+  FilePack,
+  FilePackItem,
+} from '../../entities';
+import { TelegramUsersService } from '../telegram-users/telegram-users.service';
 
 import { BotService } from './bot.service';
 
@@ -38,7 +45,11 @@ describe('BotService', () => {
 
         { provide: getRepositoryToken(BotSetting), useValue: {} },
 
+        { provide: getRepositoryToken(BotFileDownloadEvent), useValue: {} },
+
         { provide: DataSource, useValue: { query: jest.fn() } },
+
+        { provide: TelegramUsersService, useValue: {} },
       ],
     }).compile();
 
