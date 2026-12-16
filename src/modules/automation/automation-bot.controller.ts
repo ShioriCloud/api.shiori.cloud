@@ -25,16 +25,23 @@ export class AutomationBotController {
     return this.automation.ingestSubtitleSubmission(body ?? {});
   }
 
+  @Post('test-submissions')
+  ingestTest(@Body() body: Record<string, unknown>) {
+    return this.automation.ingestSubtitleSubmission(body ?? {}, true);
+  }
+
   @Get('jobs/claim')
   @ApiOperation({ summary: 'Windows worker claims runnable jobs' })
   claim(
     @Query('workerId') workerId?: string,
     @Query('worker_id') workerIdSnake?: string,
     @Query('limit') limit?: string,
+    @Query('test_mode') testMode?: string,
   ) {
     return this.automation.claimJobs(
       String(workerId ?? workerIdSnake ?? 'softsub-worker'),
       limit ? Number(limit) : undefined,
+      testMode === 'true',
     );
   }
 
@@ -120,6 +127,7 @@ export class AutomationBotController {
       download_link?: string;
       release_candidates?: unknown[];
       create_draft?: boolean;
+      test_mode?: boolean;
     },
   ) {
     return this.automation.workerProgress(id, body ?? {});

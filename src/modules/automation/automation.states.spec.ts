@@ -1,6 +1,16 @@
 import { canTransition } from './automation.states';
 
 describe('automation state transitions', () => {
+  it.each([
+    ['MUXING', 'WAITING_FOR_SUBTITLE'],
+    ['WAITING_FOR_SUBTITLE', 'DOWNLOAD_QUEUED'],
+    ['AWAITING_MANUAL_ARCHIVE', 'DOWNLOAD_QUEUED'],
+    ['ELIGIBLE', 'DOWNLOAD_QUEUED'],
+    ['NEEDS_REVIEW', 'DRAFT_QUEUED'],
+  ] as const)('supports recovery from %s to %s', (from, to) => {
+    expect(canTransition(from, to)).toBe(true);
+  });
+
   it('allows subtitle path happy transitions', () => {
     expect(canTransition('SUBTITLE_RECEIVED', 'MATCHED')).toBe(true);
     expect(canTransition('MATCHED', 'ELIGIBLE')).toBe(true);

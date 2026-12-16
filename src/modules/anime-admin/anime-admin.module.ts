@@ -18,7 +18,6 @@ import {
   UserNotification,
 } from '../../entities';
 import { PortalAuthModule } from '../portal-auth/portal-auth.module';
-import { NotificationsAdminModule } from '../notifications-admin/notifications-admin.module';
 import { BotModule } from '../bot/bot.module';
 import { AnimeAdminController } from './anime-admin.controller';
 import { AnimeAdminService } from './anime-admin.service';
@@ -26,7 +25,6 @@ import { AnimeAdminService } from './anime-admin.service';
 @Module({
   imports: [
     PortalAuthModule,
-    NotificationsAdminModule,
     BotModule,
     TypeOrmModule.forFeature([
       Anime,

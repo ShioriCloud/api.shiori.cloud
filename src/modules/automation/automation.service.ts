@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { In, Like, Not, Repository } from 'typeorm';
 import {
   Anime,
   AnimeAutomationConfig,
@@ -37,6 +37,7 @@ const JOB_STATE_FA: Record<string, string> = {
   READY_FOR_ARCHIVE: 'آماده آرشیو',
   AWAITING_MANUAL_ARCHIVE: 'نیاز به آرشیو دستی',
   ARCHIVING: 'آپلود آرشیو',
+  TEST_COMPLETED: 'پیش‌نمایش تست آماده است',
   LINKED: 'لینک شد',
   DRAFT_QUEUED: 'صف پیش‌نویس',
   AWAITING_APPROVAL: 'منتظر تأیید انتشار',
@@ -85,6 +86,7 @@ const STAGE_PCT: Record<string, number> = {
   READY_FOR_ARCHIVE: 80,
   AWAITING_MANUAL_ARCHIVE: 82,
   ARCHIVING: 88,
+  TEST_COMPLETED: 100,
   LINKED: 92,
   DRAFT_QUEUED: 95,
   AWAITING_APPROVAL: 97,
@@ -93,6 +95,10 @@ const STAGE_PCT: Record<string, number> = {
   FAILED: 0,
   CANCELLED: 0,
 };
+
+function isTest(job: AutomationJob) {
+  return job.idempotencyKey?.startsWith('test:') === true;
+}
 
 @Injectable()
 export class AutomationService {
@@ -321,6 +327,7 @@ export class AutomationService {
   private async buildAutomationHints(animeId: string) {
     const last = await this.jobRepo.findOne({
       where: {
+        idempotencyKey: Not(Like('test:%')),
         animeId,
         state: In([
           'PUBLISHED',
@@ -615,10 +622,22 @@ export class AutomationService {
   ) {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
+    if (toState === 'TEST_COMPLETED' && (!isTest(job) || !opts.patch?.progress?.test_preview)) {
+      throw new BadRequestException('Test preview required');
+    }
+    if (isTest(job) && (['DRAFT_QUEUED', 'AWAITING_APPROVAL', 'PUBLISHED'].includes(toState) || opts.patch?.draftId)) {
+      throw new BadRequestException('Test jobs cannot publish');
+    }
     if (!canTransition(job.state, toState)) {
       throw new BadRequestException(
         `Invalid transition ${job.state} → ${toState}`,
       );
+    }
+    if (
+      ['DRAFT_QUEUED', 'AWAITING_APPROVAL'].includes(toState) &&
+      !(opts.patch?.draftId === undefined ? job.draftId : opts.patch.draftId)
+    ) {
+      throw new BadRequestException('Channel draft required for approval');
     }
     const from = job.state;
     job.state = toState;
@@ -675,6 +694,17 @@ export class AutomationService {
   async retryJob(id: string) {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
+    // Recover older jobs left awaiting approval without a usable draft.
+    if (job.state === 'AWAITING_APPROVAL' && !job.draftId && job.downloadLink) {
+      await this.transitionJob(id, 'NEEDS_REVIEW', {
+        message: 'missing channel draft',
+        patch: { errorCode: 'draft_failed' },
+      });
+      return this.queueLinkedDraft(job, job.downloadLink, true);
+    }
+    if (job.state === 'NEEDS_REVIEW' && job.errorCode === 'draft_failed' && job.downloadLink) {
+      return this.queueLinkedDraft(job, job.downloadLink, true);
+    }
     if (
       ![
         'FAILED',
@@ -695,6 +725,14 @@ export class AutomationService {
     job.claimedAt = null;
     job.claimedBy = null;
 
+    if (job.state === 'WAITING_FOR_SUBTITLE' && job.downloadPath) {
+      await this.jobRepo.save(job);
+      return this.transitionJob(id, 'MUXING', { message: 'retry subtitle lookup' });
+    }
+    if (job.state === 'AWAITING_MANUAL_ARCHIVE' && job.outputPath) {
+      await this.jobRepo.save(job);
+      return this.transitionJob(id, 'ARCHIVING', { message: 'retry archive upload' });
+    }
     const hadMagnet = Boolean(job.selectedMagnet?.trim());
     const forceResearch =
       job.state === 'AWAITING_SELECTION' ||
@@ -827,7 +865,7 @@ export class AutomationService {
     extractedMeta?: Record<string, unknown>;
     anime_id?: string;
     animeId?: string;
-  }) {
+  }, testMode = false) {
     const chatId = String(
       body.telegram_chat_id ?? body.telegramChatId ?? '',
     ).trim();
@@ -847,6 +885,9 @@ export class AutomationService {
       where: { telegramChatId: chatId, telegramMessageId: messageId },
     });
     if (existing) {
+      if (testMode || existing.extractedMeta?.test_mode === true) {
+        throw new BadRequestException('Duplicate test submission. Use a new Telegram post.');
+      }
       // Same Telegram post again (forward/retry): restart pipeline + refresh live status card
       return this.retriggerExistingSubmission(existing);
     }
@@ -883,9 +924,7 @@ export class AutomationService {
           String(body.content_hash ?? body.contentHash ?? '').trim() || null,
         storedPath:
           String(body.stored_path ?? body.storedPath ?? '').trim() || null,
-        extractedMeta: (body.extracted_meta ??
-          body.extractedMeta ??
-          {}) as Record<string, unknown>,
+        extractedMeta: { ...(body.extracted_meta ?? body.extractedMeta ?? {}), test_mode: testMode },
         status:
           animeId && Number.isFinite(episodeNumber) ? 'matched' : 'ambiguous',
         matchNote,
@@ -1010,6 +1049,23 @@ export class AutomationService {
 
     const anime = await this.requireAnime(animeId);
 
+    if (submission.extractedMeta?.test_mode === true) {
+      // Never reuse, cancel or inherit a production job for the same episode.
+      const idempotencyKey = 'test:' + submission.id;
+      let job = await this.jobRepo.findOne({ where: { idempotencyKey } });
+      if (!job) {
+        job = await this.jobRepo.save(this.jobRepo.create({
+          idempotencyKey, animeId, episodeNumber, triggerSource: 'subtitle',
+          state: eligibility.mode === 'manual' ? 'NEEDS_REVIEW' : 'ELIGIBLE',
+          subtitleSubmissionId: submission.id, progress: {},
+        }));
+        await this.eventRepo.save(this.eventRepo.create({
+          jobId: job.id, fromState: null, toState: job.state, message: 'Test subtitle received',
+        }));
+      }
+      return { ok: true as const, duplicate: false as const,
+        submission: this.toSubmissionDto(submission), job: this.toJobDto(job, anime) };
+    }
     if (eligibility.mode === 'manual') {
       const created = await this.createJobFromSubtitle(
         animeId,
@@ -1056,6 +1112,7 @@ export class AutomationService {
   async requestPublish(jobId: string) {
     const job = await this.jobRepo.findOne({ where: { id: jobId } });
     if (!job) throw new NotFoundException('Job not found');
+    if (isTest(job)) throw new BadRequestException('Test jobs cannot publish');
     if (job.state !== 'AWAITING_APPROVAL') {
       throw new BadRequestException(
         `Job must be AWAITING_APPROVAL (got ${job.state})`,
@@ -1089,6 +1146,7 @@ export class AutomationService {
       .createQueryBuilder('j')
       .leftJoinAndSelect('j.anime', 'a')
       .where('j.state = :st', { st: 'AWAITING_APPROVAL' })
+      .andWhere("j.idempotency_key NOT LIKE 'test:%'")
       .andWhere('j.draft_id IS NOT NULL')
       .andWhere("NULLIF(j.progress->>'publish_requested_at', '') IS NOT NULL")
       .andWhere("NULLIF(j.progress->>'publish_claimed_at', '') IS NULL")
@@ -1241,6 +1299,7 @@ export class AutomationService {
       })) ??
       (await this.jobRepo.findOne({
         where: {
+          idempotencyKey: Not(Like('test:%')),
           animeId,
           episodeNumber,
           state: In([
@@ -1372,6 +1431,7 @@ export class AutomationService {
     if (state === 'ELIGIBLE') {
       const attachable = await this.jobRepo.find({
         where: {
+          idempotencyKey: Not(Like('test:%')),
           animeId,
           episodeNumber,
           state: In(['WAITING_FOR_SUBTITLE', 'DOWNLOADED']),
@@ -1410,6 +1470,7 @@ export class AutomationService {
     // supersede older open jobs for same ep (full restart when new subtitle arrives)
     const open = await this.jobRepo.find({
       where: {
+        idempotencyKey: Not(Like('test:%')),
         animeId,
         episodeNumber,
         state: In([
@@ -1518,13 +1579,13 @@ export class AutomationService {
 
   // ── Worker claim / progress ─────────────────────────────────────
 
-  async claimJobs(workerId: string, limitRaw?: number) {
+  async claimJobs(workerId: string, limitRaw?: number, testMode = false) {
     const limit = Math.min(10, Math.max(1, Number(limitRaw) || 3));
     const worker = String(workerId || 'worker').slice(0, 120);
     const staleBefore = new Date(Date.now() - 30 * 60 * 1000);
 
     const candidates = await this.jobRepo.find({
-      where: { state: In(WORKER_CLAIMABLE_STATES) },
+      where: { state: In(WORKER_CLAIMABLE_STATES), idempotencyKey: testMode ? Like('test:%') : Not(Like('test:%')) },
       order: { updatedAt: 'ASC' },
       take: limit * 3,
       relations: { anime: true },
@@ -1606,11 +1667,19 @@ export class AutomationService {
       download_link?: string;
       release_candidates?: unknown[];
       create_draft?: boolean;
+      test_mode?: boolean;
     },
   ) {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
 
+    if (body.state === 'TEST_COMPLETED' || job.state === 'TEST_COMPLETED') {
+      throw new BadRequestException('Test completion is server managed');
+    }
+    if (isTest(job) && body.state === 'LINKED' && !body.download_link?.trim()) {
+      throw new BadRequestException('Test preview requires an archive link');
+    }
+    if (isTest(job) !== (body.test_mode === true)) throw new BadRequestException('Worker mode mismatch');
     const patch: Partial<AutomationJob> = {};
     if (body.progress) {
       const prevLive = job.progress?.tg_live;
@@ -1664,47 +1733,61 @@ export class AutomationService {
       }
     }
 
-    // After LINKED, optionally queue channel draft
-    if (
-      body.state === 'LINKED' &&
-      body.download_link &&
-      body.create_draft !== false
-    ) {
-      try {
-        const draft = await this.channelDrafts.completeSoftsub({
-          anime_id: job.animeId,
-          episode_number: Number(job.episodeNumber),
-          download_link: body.download_link,
-          create_draft: true,
-        });
-        const draftId =
-          (draft as { draft?: { draft?: { id?: string }; id?: string } })?.draft
-            ?.draft?.id ??
-          (draft as { draft?: { id?: string } })?.draft?.id ??
-          null;
-        await this.transitionJob(id, 'DRAFT_QUEUED', {
-          message: 'channel draft queued',
-          patch: {
-            draftId: draftId ?? undefined,
-            downloadLink: body.download_link,
-          },
-        });
-        await this.transitionJob(id, 'AWAITING_APPROVAL', {
-          message: 'awaiting admin approval',
-        });
-        result = (await this.getJob(id)).job;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.logger.warn(`draft queue failed job=${id}: ${msg}`);
-        await this.transitionJob(id, 'NEEDS_REVIEW', {
-          message: `linked but draft failed: ${msg}`,
-          patch: { errorMessage: msg },
-        });
-        result = (await this.getJob(id)).job;
-      }
+    if (body.state === 'LINKED' && body.download_link && (isTest(job) || body.create_draft !== false)) {
+      result = await this.queueLinkedDraft(job, body.download_link);
     }
-
     return { ok: true as const, job: result };
+  }
+
+  private async queueLinkedDraft(job: AutomationJob, link: string, retry = false) {
+    const id = job.id;
+    try {
+      if (isTest(job)) {
+        const rendered = await this.channelDrafts.createFromEpisode(job.animeId, Number(job.episodeNumber), { testLink: link });
+        if (!rendered.preview) throw new Error(rendered.reason || 'missing_preview');
+        const latest = await this.jobRepo.findOne({ where: { id } });
+        if (!latest || !isTest(latest)) throw new Error('missing_test_job');
+        return this.transitionJob(id, 'TEST_COMPLETED', {
+          message: 'Test preview ready (admin dashboard only)',
+          patch: { draftId: null, errorCode: null, errorMessage: null,
+            progress: { ...latest.progress, test_preview: rendered.preview, test_completed_at: new Date().toISOString() } },
+        });
+      }
+      const preview = retry
+        ? await this.channelDrafts.createFromEpisode(job.animeId, Number(job.episodeNumber), {
+            softsubLink: link,
+          })
+        : (await this.channelDrafts.completeSoftsub({
+            anime_id: job.animeId,
+            episode_number: Number(job.episodeNumber),
+            download_link: link,
+            create_draft: true,
+          })).draft;
+      if (preview.skipped || !preview.draft?.id) {
+        throw new Error(preview.reason || 'missing_draft_id');
+      }
+      const progress = { ...job.progress };
+      delete progress.publish_requested_at;
+      delete progress.publish_claimed_at;
+      await this.transitionJob(id, 'DRAFT_QUEUED', {
+        message: 'channel draft queued',
+        patch: {
+          draftId: preview.draft.id,
+          downloadLink: link,
+          errorCode: null,
+          errorMessage: null,
+          ...(retry ? { progress } : {}),
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`draft queue failed job=${id}: ${msg}`);
+      return this.transitionJob(id, 'NEEDS_REVIEW', {
+        message: `linked but draft failed: ${msg}`,
+        patch: { draftId: null, errorCode: 'draft_failed', errorMessage: msg, downloadLink: link },
+      });
+    }
+    return this.transitionJob(id, 'AWAITING_APPROVAL', { message: 'awaiting admin approval' });
   }
 
   // ── helpers ─────────────────────────────────────────────────────
@@ -1890,6 +1973,7 @@ export class AutomationService {
     job: AutomationJob,
     opts: { message?: string; fromState?: AutomationJobState | null } = {},
   ): Promise<AutomationJob> {
+    if (isTest(job)) return job;
     const anime =
       (await this.animeRepo.findOne({ where: { id: job.animeId } })) ?? null;
     const html = this.buildLiveStatusHtml(job, anime, opts);
@@ -2003,6 +2087,7 @@ export class AutomationService {
         .createQueryBuilder('j')
         .setLock('pessimistic_write')
         .where("j.progress->'tg_live'->>'rev' IS NOT NULL")
+        .andWhere("j.idempotency_key NOT LIKE 'test:%'")
         .andWhere(
           `(
             j.progress->'tg_live'->>'delivered_rev' IS NULL
@@ -2216,6 +2301,7 @@ export class AutomationService {
     return {
       id: j.id,
       idempotency_key: j.idempotencyKey,
+      test_mode: isTest(j),
       anime_id: j.animeId,
       anime_title: anime?.title ?? null,
       anime_slug: anime?.slug ?? null,
@@ -2248,6 +2334,7 @@ export class AutomationService {
   private toSubmissionDto(s: SubtitleSubmission) {
     return {
       id: s.id,
+      test_mode: s.extractedMeta?.test_mode === true,
       anime_id: s.animeId,
       episode_number: s.episodeNumber != null ? Number(s.episodeNumber) : null,
       filename_title: s.filenameTitle,

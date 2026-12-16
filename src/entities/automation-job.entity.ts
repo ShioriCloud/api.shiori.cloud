@@ -27,6 +27,7 @@ export type AutomationJobState =
   | 'AWAITING_MANUAL_ARCHIVE'
   | 'ARCHIVING'
   | 'LINKED'
+  | 'TEST_COMPLETED'
   | 'DRAFT_QUEUED'
   | 'AWAITING_APPROVAL'
   | 'PUBLISHED'

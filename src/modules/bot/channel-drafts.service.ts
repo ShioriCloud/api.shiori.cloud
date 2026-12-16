@@ -7,6 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
+import { recordEpisodePublication } from '../anime-admin/episode-publication';
 import {
   Anime,
   AnimeEpisode,
@@ -269,12 +270,7 @@ export class ChannelDraftsService {
         videoFileType: 'softsub',
       },
     });
-    if (!episode) {
-      // Legacy rows may lack video_file_type filter match — fall back
-      episode = await this.episodeRepo.findOne({
-        where: { animeId: anime.id, episodeNumber },
-      });
-    }
+    const newRelease = !episode?.downloadLink;
     if (!episode) {
       episode = this.episodeRepo.create({
         animeId: anime.id,
@@ -288,10 +284,11 @@ export class ChannelDraftsService {
       if (!episode.videoFileType) episode.videoFileType = 'softsub';
     }
     const saved = await this.episodeRepo.save(episode);
+    if (newRelease) await recordEpisodePublication(this.animeRepo, anime.id);
 
     const wantDraft = body.create_draft !== false && body.createDraft !== false;
     const draft = wantDraft
-      ? await this.createFromEpisode(anime.id, episodeNumber)
+      ? await this.createFromEpisode(anime.id, episodeNumber, { episodeId: saved.id })
       : { skipped: true as const, reason: 'create_draft_false' };
 
     return {
@@ -547,6 +544,7 @@ export class ChannelDraftsService {
       this.logger.warn(
         `auto-rejected ${undeliverable.length} undeliverable channel draft(s)`,
       );
+      await this.releaseRejectedJobs(undeliverable.map((d) => d.id));
     }
 
     const recipients = await this.resolvePreviewRecipientIds();
@@ -674,7 +672,7 @@ export class ChannelDraftsService {
   async createFromEpisode(
     animeId: string,
     episodeNumber: number,
-    opts?: { requestedByTelegramId?: string | number | null },
+    opts?: { requestedByTelegramId?: string | number | null; episodeId?: string; softsubLink?: string; testLink?: string },
   ) {
     const anime = await this.animeRepo.findOne({ where: { id: animeId } });
     if (!anime) throw new NotFoundException('Anime not found');
@@ -691,8 +689,14 @@ export class ChannelDraftsService {
       };
     }
 
-    const episode = await this.episodeRepo.findOne({
-      where: { animeId, episodeNumber },
+    const episode = opts?.testLink !== undefined
+      ? { episodeNumber, videoFileType: 'softsub' as const, downloadLink: opts.testLink }
+      : await this.episodeRepo.findOne({
+      where: {
+        animeId, episodeNumber,
+        ...(opts?.episodeId ? { id: opts.episodeId } : {}),
+        ...(opts?.softsubLink ? { videoFileType: 'softsub', downloadLink: opts.softsubLink } : {}),
+      },
     });
     if (!episode) throw new NotFoundException('Episode not found');
 
@@ -735,7 +739,11 @@ export class ChannelDraftsService {
     );
 
     const episodeLines: string[] = [];
-    for (const ep of catalogEps) {
+    const entries = opts?.testLink === undefined ? catalogEps : [
+      ...catalogEps.filter(ep => Number(ep.episodeNumber) !== focus),
+      episode,
+    ];
+    for (const ep of entries) {
       const n = Number(ep.episodeNumber);
       if (!Number.isFinite(n) || n > focus) continue;
       if (n <= startAfter) continue;
@@ -779,7 +787,7 @@ export class ChannelDraftsService {
     const templateHtml = upgradeSeasonEpisodePackEmoji(
       upgradeKnownEmojisToPremiumHtml(anime.channelCaptionHtml),
     );
-    if (templateHtml !== anime.channelCaptionHtml) {
+    if (opts?.testLink === undefined && templateHtml !== anime.channelCaptionHtml) {
       anime.channelCaptionHtml = templateHtml;
       anime.updatedAt = new Date();
       await this.animeRepo.save(anime);
@@ -801,15 +809,23 @@ export class ChannelDraftsService {
       );
     }
 
-    // Drop older undelivered previews for this anime so the bot queue cannot pile up.
-    await this.draftRepo
+    if (opts?.testLink !== undefined) {
+      return { skipped: true as const, reason: 'test_preview', preview: proposedCaption,
+        anime_id: animeId, episode_number: episodeNumber };
+    }
+
+    // A different episode may still be awaiting approval.
+    const replaced = await this.draftRepo
       .createQueryBuilder()
       .update(ChannelPostDraft)
       .set({ status: 'rejected' })
       .where('anime_id = :animeId', { animeId })
+      .andWhere('episode_number = :episodeNumber', { episodeNumber })
       .andWhere('status = :status', { status: 'pending' })
       .andWhere('admin_preview_message_id IS NULL')
+      .returning('id')
       .execute();
+    await this.releaseRejectedJobs(replaced.raw.map((d: { id: string }) => d.id));
 
     const recipients = await this.resolvePreviewRecipientIds([
       opts?.requestedByTelegramId,
@@ -841,6 +857,24 @@ export class ChannelDraftsService {
     };
   }
 
+  private async releaseRejectedJobs(ids: string[]) {
+    if (!ids.length) return;
+    // A replacement draft must never inherit an older approval.
+    await this.automationJobRepo.createQueryBuilder()
+      .update(AutomationJob)
+      .set({
+        state: 'NEEDS_REVIEW',
+        draftId: null,
+        errorCode: 'draft_failed',
+        errorMessage: 'پیش‌نویس رد شد. پیش از انتشار دوباره بررسی کنید.',
+        progress: () => "progress - 'publish_requested_at' - 'publish_claimed_at'",
+        updatedAt: new Date(),
+      })
+      .where('draft_id IN (:...ids)', { ids })
+      .andWhere('state IN (:...states)', { states: ['AWAITING_APPROVAL', 'DRAFT_QUEUED'] })
+      .execute();
+  }
+
   async rejectDraft(id: string) {
     const draft = await this.draftRepo.findOne({ where: { id } });
     if (!draft) throw new NotFoundException('Draft not found');
@@ -850,6 +884,7 @@ export class ChannelDraftsService {
 
     draft.status = 'rejected';
     await this.draftRepo.save(draft);
+    await this.releaseRejectedJobs([draft.id]);
     // Keyboard clear is done by tel-bot (API often cannot reach Telegram).
     return this.toDraftDto(draft);
   }
@@ -862,7 +897,9 @@ export class ChannelDraftsService {
       .set({ status: 'rejected' })
       .where('status = :status', { status: 'pending' })
       .andWhere('admin_preview_message_id IS NULL')
+      .returning('id')
       .execute();
+    await this.releaseRejectedJobs(result.raw.map((d: { id: string }) => d.id));
 
     const cleared = Number(result.affected ?? 0);
     this.logger.log(`cleared ${cleared} pending channel draft preview(s)`);

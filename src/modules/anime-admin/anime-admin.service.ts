@@ -42,8 +42,8 @@ import {
   UserCustomListItem,
   UserNotification,
 } from '../../entities';
-import { NotificationsAdminService } from '../notifications-admin/notifications-admin.service';
 import { ChannelDraftsService } from '../bot/channel-drafts.service';
+import { recordEpisodePublication } from './episode-publication';
 
 type Payload = Record<string, unknown>;
 
@@ -90,7 +90,6 @@ export class AnimeAdminService {
     @InjectRepository(UserNotification)
     private readonly userNotificationRepo: Repository<UserNotification>,
     @InjectDataSource() private readonly dataSource: DataSource,
-    private readonly notificationsAdminService: NotificationsAdminService,
     private readonly channelDraftsService: ChannelDraftsService,
   ) {}
 
@@ -1128,10 +1127,7 @@ export class AnimeAdminService {
     });
   }
 
-  async insertEpisode(
-    body: Payload,
-    opts?: { skipAutoNotify?: boolean },
-  ) {
+  async insertEpisode(body: Payload) {
     const animeIdRaw = String(
       this.pick<string>(body, 'anime_id', 'animeId') ?? '',
     );
@@ -1163,24 +1159,7 @@ export class AnimeAdminService {
       videoFileType,
     });
     const saved = await this.episodeRepo.save(episode);
-    await this.touchAnimeLastEpisodeAt(animeId, saved.createdAt ?? new Date());
-    await this.touchAnimeLastEditedAt(animeId);
-
-    const episodeNumber = saved.episodeNumber ?? 0;
-    if (!opts?.skipAutoNotify && episodeNumber > 0) {
-      // createdBy must be a telegram user id or null — 'auto' breaks bigint FK and was swallowed.
-      void this.notificationsAdminService
-        .notifyEpisodeRelease(
-          { animeId, episodeNumber, sendTelegram: true },
-          null,
-        )
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.logger.warn(
-            `Auto notify failed for anime=${animeId} ep=${episodeNumber}: ${msg}`,
-          );
-        });
-    }
+    await recordEpisodePublication(this.animeRepo, animeId, saved.createdAt);
 
     const fileKey = parseTelegramFileDownloadKey(saved.downloadLink ?? '');
     let fileDisplay = String(saved.title ?? '').trim() || null;
@@ -1285,8 +1264,7 @@ export class AnimeAdminService {
     });
 
     if (created.length > 0) {
-      await this.touchAnimeLastEpisodeAt(animeId, new Date());
-      await this.touchAnimeLastEditedAt(animeId);
+      await recordEpisodePublication(this.animeRepo, animeId);
     }
 
     return {
