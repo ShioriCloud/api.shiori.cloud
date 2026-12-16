@@ -252,6 +252,7 @@ it('isolates a test subtitle even when re-submitted through normal intake', asyn
     find: jest.fn().mockResolvedValue([]),
   };
   const service: AutomationService = Object.assign(Object.create(AutomationService.prototype), {
+    findPairedJob: async () => null,
     subRepo, jobRepo, eventRepo: { create: (e: object) => e, save: jest.fn() },
     checkEligibility: async () => ({ ok: true, mode: 'active' }),
     requireAnime: async () => ({ id: 'anime' }),

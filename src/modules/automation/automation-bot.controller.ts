@@ -22,12 +22,12 @@ export class AutomationBotController {
   @Post('subtitle-submissions')
   @ApiOperation({ summary: 'Ingest translator subtitle from tel-bot' })
   ingestSubtitle(@Body() body: Record<string, unknown>) {
-    return this.automation.ingestSubtitleSubmission(body ?? {});
+    return this.automation.serializeIntake(s => s.ingestSubtitleSubmission(body ?? {}));
   }
 
   @Post('test-submissions')
   ingestTest(@Body() body: Record<string, unknown>) {
-    return this.automation.ingestSubtitleSubmission(body ?? {}, true);
+    return this.automation.serializeIntake(s => s.ingestSubtitleSubmission(body ?? {}, true));
   }
 
   @Get('jobs/claim')

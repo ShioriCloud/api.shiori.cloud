@@ -1,0 +1,62 @@
+import { AutomationService } from './automation.service';
+
+function fixture() {
+  const part = { id: 'part2', title: 'Series Part 2' };
+  const profile = { anime: part, animeId: part.id, altTitles: ['Series'], extra: { episode_search_offset: 13 } };
+  const rows = [profile];
+  const exact = [{ id: 'part1' }];
+  const qb = { where: jest.fn().mockReturnThis(), getMany: async () => exact };
+  const config = { status: 'disabled' };
+  const sub = { id: 'sub', status: 'ineligible', animeId: part.id, episodeNumber: 10,
+    matchNote: 'automation_disabled', originalFileName: 'Series - 23.zip',
+    extractedMeta: { test_mode: true } };
+  const service = Object.assign(Object.create(AutomationService.prototype), {
+    animeRepo: { createQueryBuilder: () => qb },
+    profileRepo: { find: async () => rows },
+    configRepo: { findOne: async () => config, save: jest.fn() },
+    subRepo: { findOne: async () => sub, save: jest.fn() },
+    requireAnime: async () => part, ensureProfile: jest.fn(),
+    checkEligibility: jest.fn().mockResolvedValue({ ok: true, mode: 'active' }),
+    eventRepo: { create: (x: object) => x, save: jest.fn() },
+    jobRepo: { findOne: async () => null, create: (x: object) => x,
+      save: jest.fn(async (x: object) => ({ id: 'job', ...x })) },
+  });
+  return { service, sub, rows, exact, config };
+}
+
+it('maps the base title and absolute number to the correct split cour', async () => {
+  const { service, exact, rows } = fixture();
+  expect(await service.resolveAnimeByTitle('Series', 23)).toMatchObject({ anime: { id: 'part2' }, localEpisode: 10 });
+  expect(await service.resolveAnimeByTitle('Series', 13)).toMatchObject({ anime: { id: 'part1' } });
+  exact[0] = { id: 'part2' };
+  expect(await service.resolveAnimeByTitle('Series Part 2', 10)).toEqual({ anime: { id: 'part2' }, note: 'exact_title' });
+  exact.length = 0;
+  rows.push({ ...rows[0], animeId: 'other' });
+  expect(await service.resolveAnimeByTitle('Series', 23)).toMatchObject({ anime: null, note: 'ambiguous_offset' });
+});
+
+it('activates only a disabled matched anime and retries the same test file once', async () => {
+  const { service, sub, config } = fixture();
+  service.findPairedJob = async () => null;
+  const opts = { activate: true, anime_id: 'part2', episode_number: 10 };
+  await expect(service.resolveSubtitleSubmission(sub.id, { ...opts, anime_id: 'part1' })).rejects.toThrow();
+  expect(config.status).toBe('disabled');
+  const result = await service.resolveSubtitleSubmission(sub.id, opts);
+  expect(config.status).toBe('active');
+  expect(result.job).toMatchObject({ test_mode: true, subtitle_submission_id: sub.id, state: 'ELIGIBLE' });
+  await expect(service.resolveSubtitleSubmission(sub.id, opts)).rejects.toThrow();
+  expect(service.jobRepo.save).toHaveBeenCalledTimes(1);
+});
+
+it('returns the sibling job without a second create or live notification', async () => {
+  const { service, sub } = fixture();
+  const query = { innerJoin: jest.fn().mockReturnThis(), where: jest.fn().mockReturnThis(),
+    andWhere: jest.fn().mockReturnThis(), orderBy: jest.fn().mockReturnThis(),
+    getOne: async () => ({ id: 'paired', idempotencyKey: 'test:first', episodeNumber: 10 }) };
+  service.jobRepo.createQueryBuilder = () => query;
+  const res = await service.processMatchedSubmission(sub);
+  expect(query.andWhere).toHaveBeenCalledWith(expect.stringContaining('test:%'), {test:true});
+  expect(query.andWhere).toHaveBeenCalledWith(expect.stringContaining('120'), expect.objectContaining({ other: 'Series - 23.ass' }));
+  expect(res.job.id).toBe('paired');
+  expect(service.jobRepo.save).not.toHaveBeenCalled();
+});

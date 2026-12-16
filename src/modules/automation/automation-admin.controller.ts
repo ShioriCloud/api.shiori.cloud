@@ -115,7 +115,7 @@ export class AutomationAdminController {
     @Param('id') id: string,
     @Body() body: Record<string, unknown>,
   ) {
-    return this.automation.resolveSubtitleSubmission(id, body ?? {});
+    return this.automation.serializeIntake(s => s.resolveSubtitleSubmission(id, body ?? {}));
   }
 
   @Post('subtitle-submissions/:id/reject')

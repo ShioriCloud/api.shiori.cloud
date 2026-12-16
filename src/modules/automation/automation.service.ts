@@ -844,6 +844,20 @@ export class AutomationService {
 
   // ── Subtitle intake (bot) ───────────────────────────────────────
 
+  // ASS and ZIP can arrive as concurrent updates from separate bot instances.
+  // Keep the lookup and all writes on one transaction-scoped connection.
+  async serializeIntake<T>(run: (service: AutomationService) => Promise<T>): Promise<T> {
+    return this.subRepo.manager.transaction(async manager => {
+      await manager.query("SELECT pg_advisory_xact_lock(hashtext('shiori.subtitle.intake'))");
+      return run(new AutomationService(
+        manager.getRepository(Anime), manager.getRepository(AnimeAutomationConfig),
+        manager.getRepository(AnimeSourceProfile), manager.getRepository(AutomationJob),
+        manager.getRepository(AutomationJobEvent), manager.getRepository(SubtitleSubmission),
+        this.channelDrafts, this.config,
+      ));
+    });
+  }
+
   async ingestSubtitleSubmission(body: {
     telegram_chat_id?: string;
     telegramChatId?: string;
@@ -896,13 +910,17 @@ export class AutomationService {
     const filenameTitle = String(
       body.filename_title ?? body.filenameTitle ?? '',
     ).trim();
-    const episodeNumber = Number(body.episode_number ?? body.episodeNumber);
+    const sourceEpisode = Number(body.episode_number ?? body.episodeNumber);
+    let episodeNumber = sourceEpisode;
     let matchNote: string | null = null;
 
     if (!animeId && filenameTitle) {
-      const resolved = await this.resolveAnimeByTitle(filenameTitle);
+      const resolved = await this.resolveAnimeByTitle(filenameTitle, sourceEpisode);
       if (resolved.anime) {
         animeId = resolved.anime.id;
+        if ('localEpisode' in resolved && resolved.localEpisode != null) {
+          episodeNumber = resolved.localEpisode;
+        }
         matchNote = resolved.note;
       } else {
         matchNote = resolved.note;
@@ -924,7 +942,7 @@ export class AutomationService {
           String(body.content_hash ?? body.contentHash ?? '').trim() || null,
         storedPath:
           String(body.stored_path ?? body.storedPath ?? '').trim() || null,
-        extractedMeta: { ...(body.extracted_meta ?? body.extractedMeta ?? {}), test_mode: testMode },
+        extractedMeta: { ...(body.extracted_meta ?? body.extractedMeta ?? {}), test_mode: testMode, source_episode: Number.isFinite(sourceEpisode) ? sourceEpisode : null },
         status:
           animeId && Number.isFinite(episodeNumber) ? 'matched' : 'ambiguous',
         matchNote,
@@ -960,7 +978,9 @@ export class AutomationService {
       .orderBy('s.createdAt', 'DESC')
       .take(limit)
       .skip(offset);
-    if (opts.status && opts.status !== 'all') {
+    if (opts.status === 'inbox') {
+      qb.andWhere("s.status IN ('ambiguous', 'ineligible')");
+    } else if (opts.status && opts.status !== 'all') {
       qb.andWhere('s.status = :st', { st: opts.status });
     }
     const [rows, total] = await qb.getManyAndCount();
@@ -977,6 +997,7 @@ export class AutomationService {
   async resolveSubtitleSubmission(
     id: string,
     body: {
+      activate?: boolean;
       anime_id?: string;
       animeId?: string;
       episode_number?: number;
@@ -994,6 +1015,20 @@ export class AutomationService {
     }
     await this.requireAnime(animeId);
 
+    if (submission.status !== 'ambiguous' && submission.status !== 'ineligible') {
+      throw new BadRequestException('This submission has already been processed');
+    }
+    if (body.activate === true) {
+      if (submission.animeId !== animeId || submission.status !== 'ineligible' ||
+          submission.matchNote !== 'automation_disabled') {
+        throw new BadRequestException('Refresh the subtitle inbox before activation');
+      }
+      const config = await this.configRepo.findOne({ where: { animeId }, lock: { mode: 'pessimistic_write' } });
+      if (!config || config.status !== 'disabled') throw new BadRequestException('Automation status changed');
+      config.status = 'active';
+      await this.configRepo.save(config);
+      await this.ensureProfile(animeId);
+    }
     submission.animeId = animeId;
     submission.episodeNumber = episodeNumber;
     submission.status = 'matched';
@@ -1018,6 +1053,21 @@ export class AutomationService {
   /**
    * After anime+episode are known: eligibility check → create/reattach job.
    */
+  private async findPairedJob(sub: SubtitleSubmission) {
+    if (!/\.(ass|zip)$/i.test(sub.originalFileName)) return null;
+    const other = sub.originalFileName.replace(/\.(ass|zip)$/i, (_, ext) =>
+      ext.toLowerCase() === 'ass' ? '.zip' : '.ass');
+    return this.jobRepo.createQueryBuilder('j')
+      .innerJoin(SubtitleSubmission, 's', 's.id = j.subtitle_submission_id')
+      .where('j.anime_id = :anime AND j.episode_number = :ep', { anime: sub.animeId, ep: sub.episodeNumber })
+      .andWhere('s.telegram_chat_id = :chat', { chat: sub.telegramChatId })
+      .andWhere("(j.idempotency_key LIKE 'test:%') = :test", { test: sub.extractedMeta?.test_mode === true })
+      .andWhere(`(s.id = :id OR (LOWER(s.original_file_name) = LOWER(:other)
+        AND ABS(EXTRACT(EPOCH FROM (s.created_at - CAST(:stamp AS timestamptz)))) <= 120
+        AND j.state NOT IN ('CANCELLED', 'FAILED')))`, { id: sub.id, other, stamp: sub.createdAt })
+      .orderBy('j.createdAt', 'DESC').getOne();
+  }
+
   private async processMatchedSubmission(submission: SubtitleSubmission) {
     const animeId = String(submission.animeId ?? '').trim();
     const episodeNumber = Number(submission.episodeNumber);
@@ -1032,6 +1082,14 @@ export class AutomationService {
       };
     }
 
+    const sibling = await this.findPairedJob(submission);
+    if (sibling) {
+      submission.status = 'matched';
+      submission.matchNote = 'paired:' + sibling.id;
+      await this.subRepo.save(submission);
+      return { ok: true as const, duplicate: true as const, reattached: true as const,
+        submission: this.toSubmissionDto(submission), job: this.toJobDto(sibling) };
+    }
     const eligibility = await this.checkEligibility(animeId, episodeNumber);
     if (!eligibility.ok) {
       submission.status = 'ineligible';
@@ -1906,7 +1964,7 @@ export class AutomationService {
       .trim();
   }
 
-  private async resolveAnimeByTitle(title: string) {
+  private async resolveAnimeByTitle(title: string, sourceEpisode: number) {
     const tRaw = title.trim();
     const t = this.normalizeMatchTitle(tRaw);
     if (!t) return { anime: null, note: 'empty_title' };
@@ -1918,13 +1976,6 @@ export class AutomationService {
         { t: tRaw },
       )
       .getMany();
-    if (exact.length === 1) {
-      return { anime: exact[0], note: 'exact_title' };
-    }
-    if (exact.length > 1) {
-      return { anime: null, note: `ambiguous_exact:${exact.length}` };
-    }
-
     // Prefer in-memory normalize so hyphen/spacing variants still match
     const profiles = await this.profileRepo.find({
       relations: { anime: true },
@@ -1941,6 +1992,21 @@ export class AutomationService {
       return candidates.includes(t);
     });
 
+    // A configured base-title alias plus absolute numbering can disambiguate split cours.
+    const mapped = byAlt.map(p => ({ p, offset: Number(p.extra?.episode_search_offset) }))
+      .filter(({ p, offset }) => Number.isInteger(offset) && offset > 0 && sourceEpisode > offset &&
+        !exact.some(a => a.id === p.animeId));
+    if (mapped.length) {
+      const highest = Math.max(...mapped.map(m => m.offset));
+      const matches = mapped.filter(m => m.offset === highest);
+      if (matches.length !== 1) return { anime: null, note: 'ambiguous_offset' };
+      return { anime: matches[0].p.anime, localEpisode: sourceEpisode - highest, note: 'absolute_episode' };
+    }
+    if (exact.length === 1) return { anime: exact[0], note: 'exact_title' };
+    if (exact.length > 1) return { anime: null, note: 'ambiguous_exact' };
+    if (byAlt.length === 1 && Number(byAlt[0].extra?.episode_search_offset) > 0) {
+      return { anime: null, note: 'ambiguous_offset' };
+    }
     if (byAlt.length === 1) {
       return { anime: byAlt[0].anime, note: 'source_profile_alt' };
     }
@@ -2335,6 +2401,7 @@ export class AutomationService {
     return {
       id: s.id,
       test_mode: s.extractedMeta?.test_mode === true,
+      source_episode: s.extractedMeta?.source_episode ?? null,
       anime_id: s.animeId,
       episode_number: s.episodeNumber != null ? Number(s.episodeNumber) : null,
       filename_title: s.filenameTitle,
