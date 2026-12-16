@@ -60,3 +60,43 @@ it('returns the sibling job without a second create or live notification', async
   expect(res.job.id).toBe('paired');
   expect(service.jobRepo.save).not.toHaveBeenCalled();
 });
+
+describe('history matching and replay', () => {
+  it('uses exact archive titles and rejects partial, conflicting and inconsistent matches', async () => {
+    const { service, exact } = fixture();
+    exact.length = 0;
+    const episode = { anime_id: 'part2', episode_number: '3', name: '[Shiori] Horemajo - 03 [1080p HEVC].mkv' };
+    const history = [episode];
+    service.animeRepo.query = async () => history;
+    service.profileRepo.find = async () => [];
+    expect((await service.resolveAnimeByTitle('Horemajo', 11)).localEpisode).toBe(11);
+    expect((await service.resolveAnimeByTitle('Hore', 11)).anime).toBeNull();
+    history.push({ ...episode, anime_id: 'other' });
+    expect((await service.resolveAnimeByTitle('Horemajo', 11)).anime).toBeNull();
+    history[1] = { ...episode, episode_number: '2' };
+    expect((await service.resolveAnimeByTitle('Horemajo', 11)).anime).toBeNull();
+  });
+
+  it('pairs only the pending sibling of the same mode', async () => {
+    const { service, sub } = fixture();
+    const testPair = { ...sub, revision: 1, status: 'ambiguous' };
+    const realPair = { ...testPair, extractedMeta: {test_mode:false} };
+    const qb = { where: jest.fn().mockReturnThis(), andWhere: jest.fn().mockReturnThis(),
+      setLock: jest.fn().mockReturnThis(), getMany: async () => [testPair, realPair] };
+    service.subRepo.createQueryBuilder = () => qb;
+    await service.attachPendingPair(sub, 'test-job');
+    expect(testPair.matchNote).toBe('paired:test-job');
+    expect(realPair.status).toBe('ambiguous');
+    expect(service.subRepo.save).toHaveBeenCalledTimes(1);
+  });
+
+  it('never learns from tests or replays production as a test', async () => {
+    const { service, sub } = fixture();
+    Object.assign(sub, { filenameTitle: 'Horemajo', status: 'ambiguous' });
+    await expect(service.resolveSubtitleSubmission(sub.id, {
+      anime_id: 'part2', episode_number: 10, remember_alias: true,
+    })).rejects.toThrow('production');
+    service.subRepo.findOneByOrFail = async () => ({ ...sub, extractedMeta: { test_mode:false } });
+    await expect(service.rematchPendingTest(sub.id)).rejects.toThrow('test submission');
+  });
+});

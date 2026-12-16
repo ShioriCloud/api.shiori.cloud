@@ -998,6 +998,7 @@ export class AutomationService {
     id: string,
     body: {
       activate?: boolean;
+      remember_alias?: boolean;
       anime_id?: string;
       animeId?: string;
       episode_number?: number;
@@ -1029,6 +1030,25 @@ export class AutomationService {
       await this.configRepo.save(config);
       await this.ensureProfile(animeId);
     }
+    if (body.remember_alias === true) {
+      const alias = submission.filenameTitle?.trim();
+      const source = Number(submission.extractedMeta?.source_episode ?? submission.episodeNumber);
+      if (!alias || source !== episodeNumber || submission.extractedMeta?.test_mode === true) {
+        throw new BadRequestException('Only same-number production titles can be remembered');
+      }
+      const match = await this.resolveAnimeByTitle(alias, source);
+      if ((match.anime && match.anime.id !== animeId) || match.note.startsWith('ambiguous')) {
+        throw new BadRequestException('Conflicting title. Resolve without saving the alias.');
+      }
+      const profile = await this.ensureProfile(animeId);
+      if (Number(profile.extra?.episode_search_offset)) {
+        throw new BadRequestException('Set split-season aliases in the source profile');
+      }
+      if (!profile.altTitles.some(t => this.normalizeMatchTitle(t) === this.normalizeMatchTitle(alias))) {
+        profile.altTitles = [...profile.altTitles, alias];
+        await this.profileRepo.save(profile);
+      }
+    }
     submission.animeId = animeId;
     submission.episodeNumber = episodeNumber;
     submission.status = 'matched';
@@ -1036,7 +1056,44 @@ export class AutomationService {
     submission.revision = (submission.revision ?? 1) + 1;
     await this.subRepo.save(submission);
 
-    return this.processMatchedSubmission(submission);
+    const result = await this.processMatchedSubmission(submission);
+    if (result.job && submission.filenameTitle) await this.attachPendingPair(submission, result.job.id);
+    return result;
+  }
+
+  // Replay only the current delivery; never sweep an entire historical inbox.
+  private async attachPendingPair(sub: SubtitleSubmission, jobId: string) {
+    const other = sub.originalFileName.replace(/\.(ass|zip)$/i, (_, ext) =>
+      ext.toLowerCase() === 'ass' ? '.zip' : '.ass');
+    if (other === sub.originalFileName) return;
+    const pending = await this.subRepo.createQueryBuilder('s')
+      .where("s.status = 'ambiguous' AND s.anime_id IS NULL")
+      .andWhere('s.telegram_chat_id = :chat', { chat: sub.telegramChatId })
+      .andWhere('LOWER(s.original_file_name) = LOWER(:other)', { other })
+      .andWhere('ABS(EXTRACT(EPOCH FROM (s.created_at - CAST(:stamp AS timestamptz)))) <= 120', { stamp: sub.createdAt })
+      .setLock('pessimistic_write').getMany();
+    for (const pair of pending) {
+      if ((pair.extractedMeta?.test_mode === true) !== (sub.extractedMeta?.test_mode === true)) continue;
+      pair.animeId = sub.animeId;
+      pair.episodeNumber = sub.episodeNumber;
+      pair.status = 'matched';
+      pair.matchNote = 'paired:' + jobId;
+      pair.revision++;
+      await this.subRepo.save(pair);
+    }
+  }
+
+  async rematchPendingTest(id: string) {
+    const sub = await this.subRepo.findOneByOrFail({ id });
+    if (sub.status !== 'ambiguous' || sub.extractedMeta?.test_mode !== true || !sub.filenameTitle) {
+      throw new BadRequestException('Expected an unresolved test submission');
+    }
+    const source = Number(sub.extractedMeta.source_episode ?? sub.episodeNumber);
+    const match = await this.resolveAnimeByTitle(sub.filenameTitle, source);
+    if (!match.anime) throw new BadRequestException(match.note);
+    return this.resolveSubtitleSubmission(id, {
+      anime_id: match.anime.id, episode_number: match.localEpisode ?? source,
+    });
   }
 
   async rejectSubtitleSubmission(id: string) {
@@ -2015,21 +2072,34 @@ export class AutomationService {
       return { anime: null, note: `ambiguous_alt:${byAlt.length}` };
     }
 
-    const fuzzy = await this.animeRepo
-      .createQueryBuilder('a')
-      .where(
-        '(a.title ILIKE :q OR a.title_romaji ILIKE :q OR a.slug ILIKE :q)',
-        { q: `%${tRaw}%` },
-      )
-      .take(5)
-      .getMany();
-    if (fuzzy.length === 1) {
-      return { anime: fuzzy[0], note: 'fuzzy_unique' };
+    // Never auto-select a substring (e.g. a different season with a similar title).
+    const history: { anime_id: string; episode_number: string; name: string }[] =
+      await this.animeRepo.query(`
+        SELECT DISTINCT e.anime_id, e.episode_number, names.name
+        FROM episodes e
+        LEFT JOIN files f ON f.is_active AND f.key = substring(e.download_link FROM '[?&]start=get_([^&#]+)')
+          AND e.download_link ~* '^https://t[.]me/ShioriUploadBot[?]'
+        CROSS JOIN LATERAL (VALUES (e.title), (f.file_name)) names(name)
+        WHERE names.name ILIKE '[Shiori] %'
+          AND strpos(lower(regexp_replace(translate(names.name, '‐‑‒–−－', '------'), '[[:space:]]+', ' ', 'g')), $1) > 0
+      `, [t]);
+    const ids = new Set<string>();
+    const offsets = new Set<number>();
+    for (const row of history) {
+      const parsed = row.name.trim().match(/^\[Shiori\]\s+(.+?)\s+-\s+(\d{1,4})\s+\[.*\]\.(?:mkv|mp4)$/i);
+      if (!parsed || this.normalizeMatchTitle(parsed[1]) !== t) continue;
+      ids.add(row.anime_id);
+      offsets.add(Number(parsed[2]) - Number(row.episode_number));
     }
-    if (fuzzy.length > 1) {
-      return { anime: null, note: `ambiguous_fuzzy:${fuzzy.length}` };
+    if (!ids.size) return { anime: null, note: 'not_found' };
+    if (ids.size !== 1 || offsets.size !== 1) return { anime: null, note: 'ambiguous_history' };
+    const [id] = ids;
+    const [offset] = offsets;
+    const profile = profiles.find(p => p.animeId === id);
+    if (offset !== Number(profile?.extra?.episode_search_offset ?? 0) || sourceEpisode <= offset) {
+      return { anime: null, note: 'ambiguous_history_offset' };
     }
-    return { anime: null, note: 'not_found' };
+    return { anime: await this.requireAnime(id), localEpisode: sourceEpisode - offset, note: 'episode_history' };
   }
 
   /**

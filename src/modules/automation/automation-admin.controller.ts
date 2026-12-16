@@ -55,6 +55,13 @@ export class AutomationAdminController {
     });
   }
 
+  @Post('subtitle-submissions/:id/rematch-test')
+  @UseGuards(PortalAuthGuard)
+  @ApiHeader({ name: 'x-portal-token', required: true })
+  rematchTest(@Param('id') id: string) {
+    return this.automation.serializeIntake(s => s.rematchPendingTest(id));
+  }
+
   private assertCronSecret(cronSecret: string | undefined) {
     const expected = String(
       this.config.get<string>('cron.secret') ?? '',
