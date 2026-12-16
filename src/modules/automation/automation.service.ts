@@ -1062,9 +1062,10 @@ export class AutomationService {
       .where('j.anime_id = :anime AND j.episode_number = :ep', { anime: sub.animeId, ep: sub.episodeNumber })
       .andWhere('s.telegram_chat_id = :chat', { chat: sub.telegramChatId })
       .andWhere("(j.idempotency_key LIKE 'test:%') = :test", { test: sub.extractedMeta?.test_mode === true })
-      .andWhere(`(s.id = :id OR (LOWER(s.original_file_name) = LOWER(:other)
+      .andWhere(`(s.id = :id OR ((LOWER(s.original_file_name) = LOWER(:other)
+          OR (s.telegram_file_id = :fileId AND LOWER(s.original_file_name) = LOWER(:sameName)))
         AND ABS(EXTRACT(EPOCH FROM (s.created_at - CAST(:stamp AS timestamptz)))) <= 120
-        AND j.state NOT IN ('CANCELLED', 'FAILED')))`, { id: sub.id, other, stamp: sub.createdAt })
+        AND j.state NOT IN ('CANCELLED', 'FAILED')))`, { id: sub.id, other, stamp: sub.createdAt, fileId: sub.telegramFileId || null, sameName: sub.originalFileName })
       .orderBy('j.createdAt', 'DESC').getOne();
   }
 

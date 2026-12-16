@@ -8,7 +8,7 @@ function fixture() {
   const qb = { where: jest.fn().mockReturnThis(), getMany: async () => exact };
   const config = { status: 'disabled' };
   const sub = { id: 'sub', status: 'ineligible', animeId: part.id, episodeNumber: 10,
-    matchNote: 'automation_disabled', originalFileName: 'Series - 23.zip',
+    matchNote: 'automation_disabled', originalFileName: 'Series - 23.zip', telegramFileId: 'test-file',
     extractedMeta: { test_mode: true } };
   const service = Object.assign(Object.create(AutomationService.prototype), {
     animeRepo: { createQueryBuilder: () => qb },
@@ -56,7 +56,7 @@ it('returns the sibling job without a second create or live notification', async
   service.jobRepo.createQueryBuilder = () => query;
   const res = await service.processMatchedSubmission(sub);
   expect(query.andWhere).toHaveBeenCalledWith(expect.stringContaining('test:%'), {test:true});
-  expect(query.andWhere).toHaveBeenCalledWith(expect.stringContaining('120'), expect.objectContaining({ other: 'Series - 23.ass' }));
+  expect(query.andWhere).toHaveBeenCalledWith(expect.stringContaining('120'), expect.objectContaining({ other: 'Series - 23.ass', fileId: 'test-file', sameName: 'Series - 23.zip' }));
   expect(res.job.id).toBe('paired');
   expect(service.jobRepo.save).not.toHaveBeenCalled();
 });
