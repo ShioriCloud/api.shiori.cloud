@@ -56,7 +56,8 @@ it('returns the sibling job without a second create or live notification', async
   service.jobRepo.createQueryBuilder = () => query;
   const res = await service.processMatchedSubmission(sub);
   expect(query.andWhere).toHaveBeenCalledWith(expect.stringContaining('test:%'), {test:true});
-  expect(query.andWhere).toHaveBeenCalledWith(expect.stringContaining('120'), expect.objectContaining({ other: 'Series - 23.ass', fileId: 'test-file', sameName: 'Series - 23.zip' }));
+  expect(query.andWhere).toHaveBeenCalledWith(expect.stringContaining(':other'), expect.objectContaining({ other: 'Series - 23.ass', fileId: 'test-file', sameName: 'Series - 23.zip' }));
+  expect(query.andWhere.mock.calls.flat().join(' ')).not.toContain('created_at');
   expect(res.job.id).toBe('paired');
   expect(service.jobRepo.save).not.toHaveBeenCalled();
 });
@@ -85,6 +86,7 @@ describe('history matching and replay', () => {
       setLock: jest.fn().mockReturnThis(), getMany: async () => [testPair, realPair] };
     service.subRepo.createQueryBuilder = () => qb;
     await service.attachPendingPair(sub, 'test-job');
+    expect(qb.andWhere.mock.calls.flat().join(' ')).not.toContain('created_at');
     expect(testPair.matchNote).toBe('paired:test-job');
     expect(realPair.status).toBe('ambiguous');
     expect(service.subRepo.save).toHaveBeenCalledTimes(1);

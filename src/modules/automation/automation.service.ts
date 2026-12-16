@@ -902,7 +902,18 @@ export class AutomationService {
       if (testMode || existing.extractedMeta?.test_mode === true) {
         throw new BadRequestException('Duplicate test submission. Use a new Telegram post.');
       }
-      // Same Telegram post again (forward/retry): restart pipeline + refresh live status card
+      // A redelivered Telegram update must not reset a live or published job.
+      if (existing.animeId && existing.episodeNumber) {
+        const paired = await this.findPairedJob(existing);
+        if (paired) {
+          return {
+            ok: true as const,
+            duplicate: true as const,
+            submission: this.toSubmissionDto(existing),
+            job: this.toJobDto(paired),
+          };
+        }
+      }
       return this.retriggerExistingSubmission(existing);
     }
 
@@ -1070,7 +1081,6 @@ export class AutomationService {
       .where("s.status = 'ambiguous' AND s.anime_id IS NULL")
       .andWhere('s.telegram_chat_id = :chat', { chat: sub.telegramChatId })
       .andWhere('LOWER(s.original_file_name) = LOWER(:other)', { other })
-      .andWhere('ABS(EXTRACT(EPOCH FROM (s.created_at - CAST(:stamp AS timestamptz)))) <= 120', { stamp: sub.createdAt })
       .setLock('pessimistic_write').getMany();
     for (const pair of pending) {
       if ((pair.extractedMeta?.test_mode === true) !== (sub.extractedMeta?.test_mode === true)) continue;
@@ -1107,9 +1117,8 @@ export class AutomationService {
     return { ok: true as const, submission: this.toSubmissionDto(submission) };
   }
 
-  /**
-   * After anime+episode are known: eligibility check → create/reattach job.
-   */
+  // Pair the two formats regardless of upload time. A new file in the same
+  // format can be a correction, so require the Telegram file ID for that case.
   private async findPairedJob(sub: SubtitleSubmission) {
     if (!/\.(ass|zip)$/i.test(sub.originalFileName)) return null;
     const other = sub.originalFileName.replace(/\.(ass|zip)$/i, (_, ext) =>
@@ -1119,10 +1128,17 @@ export class AutomationService {
       .where('j.anime_id = :anime AND j.episode_number = :ep', { anime: sub.animeId, ep: sub.episodeNumber })
       .andWhere('s.telegram_chat_id = :chat', { chat: sub.telegramChatId })
       .andWhere("(j.idempotency_key LIKE 'test:%') = :test", { test: sub.extractedMeta?.test_mode === true })
-      .andWhere(`(s.id = :id OR ((LOWER(s.original_file_name) = LOWER(:other)
-          OR (s.telegram_file_id = :fileId AND LOWER(s.original_file_name) = LOWER(:sameName)))
-        AND ABS(EXTRACT(EPOCH FROM (s.created_at - CAST(:stamp AS timestamptz)))) <= 120
-        AND j.state NOT IN ('CANCELLED', 'FAILED')))`, { id: sub.id, other, stamp: sub.createdAt, fileId: sub.telegramFileId || null, sameName: sub.originalFileName })
+      .andWhere("j.state NOT IN ('CANCELLED', 'FAILED')")
+      .andWhere(
+        `(s.id = :id OR LOWER(s.original_file_name) = LOWER(:other)
+          OR (s.telegram_file_id = :fileId AND LOWER(s.original_file_name) = LOWER(:sameName)))`,
+        {
+          id: sub.id,
+          other,
+          fileId: sub.telegramFileId || null,
+          sameName: sub.originalFileName,
+        },
+      )
       .orderBy('j.createdAt', 'DESC').getOne();
   }
 
