@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Like, Not, Repository } from 'typeorm';
+import { In, Like, Not, Raw, Repository } from 'typeorm';
 import {
   Anime,
   AnimeAutomationConfig,
@@ -25,6 +25,7 @@ const JOB_STATE_FA: Record<string, string> = {
   SUBTITLE_RECEIVED: 'ساب دریافت شد',
   MATCHED: 'مچ شد',
   ELIGIBLE: 'آماده اجرا',
+  WAITING_FOR_RELEASE: 'در انتظار ریلیز',
   SEARCHING: 'جستجوی ریلیز',
   AWAITING_SELECTION: 'نیاز به انتخاب ریلیز',
   DOWNLOAD_QUEUED: 'صف دانلود',
@@ -49,6 +50,7 @@ const JOB_STATE_FA: Record<string, string> = {
 
 const STAGE_HINT_FA: Record<string, string> = {
   ELIGIBLE: 'به‌زودی جستجوی ریلیز شروع می‌شود',
+  WAITING_FOR_RELEASE: 'جست‌وجوی خودکار ریلیز ادامه دارد',
   SEARCHING: 'در حال پیدا کردن فایل روی Nyaa…',
   AWAITING_SELECTION: 'ریلیز پیدا نشد یا مبهم است — از داشبورد انتخاب کن',
   DOWNLOAD_QUEUED: 'دانلود در صف qBittorrent',
@@ -75,6 +77,7 @@ const TRIGGER_FA: Record<string, string> = {
 
 const STAGE_PCT: Record<string, number> = {
   ELIGIBLE: 8,
+  WAITING_FOR_RELEASE: 12,
   SEARCHING: 15,
   AWAITING_SELECTION: 18,
   DOWNLOAD_QUEUED: 25,
@@ -156,7 +159,12 @@ export class AutomationService {
       })
       .getCount();
 
+    const overdue = await this.jobRepo.count({ where: {
+      state: 'WAITING_FOR_RELEASE',
+      progress: Raw(alias => `(${alias} ->> 'nyaa_wait_started_at')::bigint <= :cutoff`, { cutoff: Date.now() - 86400000 }),
+    } });
     const needsAttention =
+      overdue +
       needsReview +
       awaitingArchive +
       awaitingSelection +
@@ -640,6 +648,16 @@ export class AutomationService {
       throw new BadRequestException('Channel draft required for approval');
     }
     const from = job.state;
+    if (toState === 'WAITING_FOR_RELEASE') {
+      const next = opts.patch?.progress?.nyaa_next_at;
+      const start = opts.patch?.progress?.nyaa_wait_started_at;
+      if (!Number.isSafeInteger(next) || !Number.isSafeInteger(start) ||
+          Number(start) <= 0 || Number(next) <= Number(start) || Number(next) > Date.now() + 3700000) {
+        throw new BadRequestException('Invalid release schedule');
+      }
+      job.claimedAt = null;
+      job.claimedBy = null;
+    }
     job.state = toState;
     if (opts.patch) Object.assign(job, opts.patch);
     job.updatedAt = new Date();
@@ -655,6 +673,7 @@ export class AutomationService {
     );
     const skipLive =
       opts.skipAdminNotify ||
+      (from === 'WAITING_FOR_RELEASE' && toState === 'SEARCHING') ||
       from === toState ||
       (toState === 'CANCELLED' &&
         String(opts.message ?? '').includes('superseded'));
@@ -713,6 +732,7 @@ export class AutomationService {
         'AWAITING_SELECTION',
         'AWAITING_MANUAL_ARCHIVE',
         'WAITING_FOR_SUBTITLE',
+        'WAITING_FOR_RELEASE',
         'SEARCHING',
         'ELIGIBLE',
       ].includes(job.state)
@@ -736,6 +756,7 @@ export class AutomationService {
     const hadMagnet = Boolean(job.selectedMagnet?.trim());
     const forceResearch =
       job.state === 'AWAITING_SELECTION' ||
+      job.state === 'WAITING_FOR_RELEASE' ||
       job.state === 'SEARCHING' ||
       job.state === 'ELIGIBLE' ||
       !hadMagnet;
@@ -751,7 +772,8 @@ export class AutomationService {
       job.progress = {
         ...(job.progress ?? {}),
         nyaa_last_attempt_at: 0,
-        nyaa_misses: 0,
+        nyaa_next_at: 0,
+        nyaa_misses: job.state === 'WAITING_FOR_RELEASE' ? job.progress?.nyaa_misses : 0,
       };
     } else {
       job.releaseCandidates = [];
@@ -777,7 +799,7 @@ export class AutomationService {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
     if (
-      !['AWAITING_SELECTION', 'NEEDS_REVIEW', 'SEARCHING', 'ELIGIBLE'].includes(
+      !['AWAITING_SELECTION', 'NEEDS_REVIEW', 'SEARCHING', 'WAITING_FOR_RELEASE', 'ELIGIBLE'].includes(
         job.state,
       )
     ) {
@@ -1437,6 +1459,7 @@ export class AutomationService {
           state: In([
             'ELIGIBLE',
             'SEARCHING',
+            'WAITING_FOR_RELEASE',
             'AWAITING_SELECTION',
             'DOWNLOAD_QUEUED',
             'DOWNLOADING',
@@ -1608,6 +1631,7 @@ export class AutomationService {
         state: In([
           'ELIGIBLE',
           'SEARCHING',
+          'WAITING_FOR_RELEASE',
           'AWAITING_SELECTION',
           'DOWNLOAD_QUEUED',
           'DOWNLOADING',
@@ -1716,8 +1740,16 @@ export class AutomationService {
     const worker = String(workerId || 'worker').slice(0, 120);
     const staleBefore = new Date(Date.now() - 30 * 60 * 1000);
 
+    // Apply the schedule before LIMIT so sleeping jobs cannot starve the queue.
+    const idempotencyKey = testMode ? Like('test:%') : Not(Like('test:%'));
     const candidates = await this.jobRepo.find({
-      where: { state: In(WORKER_CLAIMABLE_STATES), idempotencyKey: testMode ? Like('test:%') : Not(Like('test:%')) },
+      where: [
+        { state: In(WORKER_CLAIMABLE_STATES.filter(s => s !== 'WAITING_FOR_RELEASE')), idempotencyKey },
+        {
+          state: 'WAITING_FOR_RELEASE', idempotencyKey,
+          progress: Raw(alias => `COALESCE((${alias} ->> 'nyaa_next_at')::bigint, 0) <= :due`, { due: Date.now() }),
+        },
+      ],
       order: { updatedAt: 'ASC' },
       take: limit * 3,
       relations: { anime: true },
@@ -2169,8 +2201,11 @@ export class AutomationService {
     const filled = Math.round(Math.min(10, Math.max(0, pct) / 10));
     const bar = '▓'.repeat(filled) + '░'.repeat(10 - filled);
     const trigger = TRIGGER_FA[String(job.triggerSource ?? '')] || 'اتوماسیون';
-    const hint =
-      STAGE_HINT_FA[state] || this.persianizeWorkerMessage(opts.message) || '';
+    const overdue = state === 'WAITING_FOR_RELEASE' &&
+      Date.now() - Number(job.progress?.nyaa_wait_started_at) >= 86400000;
+    const hint = overdue
+      ? '⚠️ بیش از ۲۴ ساعت در انتظار ریلیز. جست‌وجو هر ساعت ادامه دارد.'
+      : STAGE_HINT_FA[state] || this.persianizeWorkerMessage(opts.message) || '';
 
     const epNum = Number(job.episodeNumber);
     const epLabel = Number.isFinite(epNum)

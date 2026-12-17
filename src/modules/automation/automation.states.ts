@@ -4,6 +4,7 @@ import type { AutomationJobState } from '../../entities/automation-job.entity';
 export const WORKER_CLAIMABLE_STATES: AutomationJobState[] = [
   'ELIGIBLE',
   'SEARCHING',
+  'WAITING_FOR_RELEASE',
   'DOWNLOAD_QUEUED',
   'DOWNLOADING',
   'DOWNLOADED',
@@ -37,7 +38,12 @@ export const ALLOWED_TRANSITIONS: Record<
     'FAILED',
     'CANCELLED',
   ],
+  WAITING_FOR_RELEASE: [
+    'SEARCHING', 'ELIGIBLE', 'DOWNLOAD_QUEUED', 'AWAITING_SELECTION',
+    'NEEDS_REVIEW', 'FAILED', 'CANCELLED',
+  ],
   SEARCHING: [
+    'WAITING_FOR_RELEASE',
     'ELIGIBLE',
     'AWAITING_SELECTION',
     'DOWNLOAD_QUEUED',

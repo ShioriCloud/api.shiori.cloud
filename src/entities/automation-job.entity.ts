@@ -15,6 +15,7 @@ export type AutomationJobState =
   | 'MATCHED'
   | 'ELIGIBLE'
   | 'SEARCHING'
+  | 'WAITING_FOR_RELEASE'
   | 'AWAITING_SELECTION'
   | 'DOWNLOAD_QUEUED'
   | 'DOWNLOADING'

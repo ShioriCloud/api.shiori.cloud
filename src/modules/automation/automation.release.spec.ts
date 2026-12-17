@@ -282,7 +282,44 @@ it('isolates a test subtitle even when re-submitted through normal intake', asyn
   await expect(service.ingestSubtitleSubmission(body)).rejects.toThrow('Duplicate test');
   await service.claimJobs('real', 1);
   await service.claimJobs('test', 1, true);
-  const filters = jobRepo.find.mock.calls.map(([opts]) => opts.where.idempotencyKey);
+  const filters = jobRepo.find.mock.calls.map(([opts]) => opts.where[0].idempotencyKey);
+  for (const [opts] of jobRepo.find.mock.calls) {
+    expect(opts.where[0].state.value).not.toContain('WAITING_FOR_RELEASE');
+    expect(opts.where[1].state).toBe('WAITING_FOR_RELEASE');
+    expect(opts.where[1].idempotencyKey).toEqual(opts.where[0].idempotencyKey);
+    // TypeORM needs whitespace before the JSON operator to quote the table alias.
+    expect(opts.where[1].progress.getSql('Job.progress')).toContain("Job.progress ->> 'nyaa_next_at'");
+  }
   expect(filters.map(f => f.type)).toEqual(['not', 'like']);
   expect(filters[1].value).toBe('test:%');
+});
+
+describe('scheduled release search', () => {
+  const clock = Date.now();
+  const progress = { nyaa_wait_started_at: clock, nyaa_next_at: clock + 120000,
+    nyaa_misses: 6, judas_seen_at: clock };
+  it('resumes the same test job on demand without restarting the grace window', async () => {
+    const {service, job} = setup('SEARCHING');
+    Object.assign(job, {idempotencyKey:'test:episode',claimedBy:'old'});
+    await service.workerProgress(job.id,{state:'WAITING_FOR_RELEASE',progress,test_mode:true});
+    expect(job).toMatchObject({state:'WAITING_FOR_RELEASE',claimedBy:null});
+    await service.retryJob(job.id);
+    expect(job).toMatchObject({state:'ELIGIBLE',idempotencyKey:'test:episode',
+      progress:{nyaa_next_at:0,judas_seen_at:clock,nyaa_misses:6}});
+  });
+  it('supports manual selection and cancellation but never produces a test publication', async () => {
+    const {service,job}=setup('WAITING_FOR_RELEASE');
+    Object.assign(job,{idempotencyKey:'test:episode',progress});
+    await expect(service.workerProgress(job.id,{state:'SEARCHING'})).rejects.toThrow('mode mismatch');
+    await expect(service.transitionJob(job.id,'PUBLISHED')).rejects.toThrow();
+    await service.selectRelease(job.id,{magnet:'manual'});
+    expect(job).toMatchObject({state:'DOWNLOAD_QUEUED',selectedMagnet:'manual'});
+    const other=setup('WAITING_FOR_RELEASE');
+    await other.service.cancelJob(other.job.id);
+    await expect(other.service.transitionJob(other.job.id,'SEARCHING')).rejects.toThrow();
+  });
+  it('rejects a missing deadline',async()=>{
+    const {service,job}=setup('SEARCHING');
+    await expect(service.workerProgress(job.id,{state:'WAITING_FOR_RELEASE'})).rejects.toThrow('Invalid release schedule');
+  });
 });
