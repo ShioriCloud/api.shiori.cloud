@@ -35,49 +35,40 @@ function setup(state = 'ARCHIVING') {
 }
 
 describe('automation release recovery', () => {
-  it.each([
-    { skipped: true, reason: 'no_channel_template' },
-    { skipped: true, reason: 'no_download_link' },
-    { skipped: false, draft: {} },
-  ])('does not request approval for %j', async (draft) => {
-    const { service, job, previews } = setup();
-    previews.completeSoftsub.mockResolvedValue({ draft });
-    await service.workerProgress(job.id, {
-      state: 'LINKED',
-      download_link: 'link',
-    });
-    expect(job).toMatchObject({
-      state: 'NEEDS_REVIEW',
-      draftId: null,
-      errorCode: 'draft_failed',
-    });
-    previews.createFromEpisode.mockResolvedValue({
-      skipped: false,
-      draft: { id: 'preview' },
-    });
-    await service.retryJob(job.id);
-    expect(job).toMatchObject({
-      state: 'AWAITING_APPROVAL',
-      draftId: 'preview',
-      errorCode: null,
-    });
-    expect(previews.completeSoftsub).toHaveBeenCalledTimes(1);
-    expect(previews.createFromEpisode).toHaveBeenCalledWith('anime', 12, {
-      softsubLink: 'link',
-    });
-  });
-
-  it('accepts a real preview and keeps its identifier', async () => {
-    const { service, job, previews } = setup();
-    previews.completeSoftsub.mockResolvedValue({
-      draft: { skipped: false, draft: { id: 'p' } },
-    });
-    await service.workerProgress(job.id, {
-      state: 'LINKED',
-      download_link: 'link',
-    });
-    expect(job).toMatchObject({ state: 'AWAITING_APPROVAL', draftId: 'p' });
-  });
+  it.each([true, false])(
+    'queues a private preview only, retry=%s',
+    async (retry) => {
+      const { service, job, previews } = setup();
+      const link = 'https://t.me/ShioriUploadBot?start=get_123';
+      if (retry)
+        previews.createFromEpisode.mockResolvedValueOnce({ skipped: true });
+      previews.createFromEpisode.mockResolvedValue({
+        preview: 'E25',
+        poster: { media_id: 'photo' },
+      });
+      await service.workerProgress(job.id, {
+        state: 'LINKED',
+        download_link: link,
+        archive_file_key: '123',
+      });
+      if (retry) {
+        expect(job).toMatchObject({
+          state: 'NEEDS_REVIEW',
+          errorCode: 'draft_failed',
+        });
+        await service.retryJob(job.id);
+      }
+      expect(job).toMatchObject({
+        state: 'DRAFT_QUEUED',
+        draftId: null,
+        progress: { publication: { phase: 'preview', caption: 'E25' } },
+      });
+      expect(previews.completeSoftsub).not.toHaveBeenCalled();
+      expect(previews.createFromEpisode).toHaveBeenCalledWith('anime', 12, {
+        testLink: link,
+      });
+    },
+  );
 
   it('blocks approval transitions without a draft', async () => {
     const { service } = setup('DRAFT_QUEUED');
@@ -197,48 +188,81 @@ describe('isolated test pipeline', () => {
   it('renders the real template without writing episodes, anime, publish queue or notifications', async () => {
     const { service, job, previews } = testJob();
     const write = jest.fn();
-    const renderer: ChannelDraftsService = Object.assign(Object.create(ChannelDraftsService.prototype), {
-      animeRepo: { findOne: async () => ({ id: 'anime', channelCoverFileId: 'cover', channelCaptionHtml: '<b>Title</b>' }), save: write },
-      episodeRepo: { find: async () => [], save: write },
-      subtitleRepo: { find: async () => [] },
-      draftRepo: { createQueryBuilder: write, save: write },
-      miniAppBotUsername: () => 'TestBot',
-      logger: { log: jest.fn(), warn: jest.fn() },
-    });
-    previews.createFromEpisode.mockImplementation(renderer.createFromEpisode.bind(renderer));
+    const renderer: ChannelDraftsService = Object.assign(
+      Object.create(ChannelDraftsService.prototype),
+      {
+        animeRepo: {
+          findOne: async () => ({
+            id: 'anime',
+            channelCoverFileId: 'cover',
+            channelCaptionHtml: '<b>Title</b>',
+          }),
+          save: write,
+        },
+        episodeRepo: { find: async () => [], save: write },
+        subtitleRepo: { find: async () => [] },
+        draftRepo: { createQueryBuilder: write, save: write },
+        miniAppBotUsername: () => 'TestBot',
+        logger: { log: jest.fn(), warn: jest.fn() },
+      },
+    );
+    previews.createFromEpisode.mockImplementation(
+      renderer.createFromEpisode.bind(renderer),
+    );
     const result = await service.workerProgress(job.id, {
-      test_mode: true, state: 'LINKED', download_link: 'https://t.me/TestBot?start=test', create_draft: true,
+      test_mode: true,
+      state: 'LINKED',
+      download_link: 'https://t.me/TestBot?start=test',
+      create_draft: true,
     });
     expect(result.job.state).toBe('TEST_COMPLETED');
     expect(result.job.progress.test_preview).toContain('Title');
     expect(result.job.draft_id).toBeNull();
     expect(write).not.toHaveBeenCalled();
     expect(previews.completeSoftsub).not.toHaveBeenCalled();
-    await expect(service.requestPublish(job.id)).rejects.toThrow('cannot publish');
+    await expect(service.requestPublish(job.id)).rejects.toThrow(
+      'cannot publish',
+    );
   });
 
   it('keeps the first episode poster with the test caption, independent of worker input', async () => {
-    const {service, job, previews} = testJob();
+    const { service, job, previews } = testJob();
     job.episodeNumber = 1;
-    const poster = { media_id: 'photo', url: 'https://media.example/first.jpg' };
-    await expect(service.workerProgress(job.id, {
-      test_mode: true, progress: { test_poster: poster },
-    })).rejects.toThrow('server managed');
+    const poster = {
+      media_id: 'photo',
+      url: 'https://media.example/first.jpg',
+    };
+    await expect(
+      service.workerProgress(job.id, {
+        test_mode: true,
+        progress: { test_poster: poster },
+      }),
+    ).rejects.toThrow('server managed');
     previews.createFromEpisode.mockResolvedValue({ preview: 'E01', poster });
     const result = await service.workerProgress(job.id, {
-      test_mode: true, state: 'LINKED', download_link: 'https://t.me/TestBot?start=test',
+      test_mode: true,
+      state: 'LINKED',
+      download_link: 'https://t.me/TestBot?start=test',
     });
     expect(result.job.state).toBe('TEST_COMPLETED');
-    expect(result.job.progress).toMatchObject({test_preview: 'E01', test_poster: poster});
+    expect(result.job.progress).toMatchObject({
+      test_preview: 'E01',
+      test_poster: poster,
+    });
     expect(result.job.draft_id).toBeNull();
     expect(previews.completeSoftsub).not.toHaveBeenCalled();
   });
 
   it('retries missing templates without invoking production completion', async () => {
     const { service, job, previews } = testJob();
-    previews.createFromEpisode.mockResolvedValueOnce({ reason: 'no_channel_template' })
+    previews.createFromEpisode
+      .mockResolvedValueOnce({ reason: 'no_channel_template' })
       .mockResolvedValueOnce({ preview: 'caption' });
-    await service.workerProgress(job.id, { test_mode: true, state: 'LINKED', download_link: 'link' });
+    await service.workerProgress(job.id, {
+      test_mode: true,
+      state: 'LINKED',
+      download_link: 'link',
+    });
     expect(job.state).toBe('NEEDS_REVIEW');
     await service.retryJob(job.id);
     expect(job.state).toBe('TEST_COMPLETED');
@@ -248,10 +272,18 @@ describe('isolated test pipeline', () => {
   it('blocks mismatched workers and forged approval even with a draft ID', async () => {
     const { service, job } = testJob('AWAITING_APPROVAL');
     Object.assign(job, { draftId: 'fake' });
-    await expect(service.workerProgress(job.id, {})).rejects.toThrow('mode mismatch');
-    await expect(setup().service.workerProgress(job.id, { test_mode: true })).rejects.toThrow('mode mismatch');
-    await expect(service.requestPublish(job.id)).rejects.toThrow('cannot publish');
-    await expect(service.transitionJob(job.id, 'PUBLISHED')).rejects.toThrow('cannot publish');
+    await expect(service.workerProgress(job.id, {})).rejects.toThrow(
+      'mode mismatch',
+    );
+    await expect(
+      setup().service.workerProgress(job.id, { test_mode: true }),
+    ).rejects.toThrow('mode mismatch');
+    await expect(service.requestPublish(job.id)).rejects.toThrow(
+      'cannot publish',
+    );
+    await expect(service.transitionJob(job.id, 'PUBLISHED')).rejects.toThrow(
+      'cannot publish',
+    );
   });
 });
 
@@ -268,58 +300,101 @@ it('isolates a test subtitle even when re-submitted through normal intake', asyn
     findOne: jest.fn().mockResolvedValue(null),
     find: jest.fn().mockResolvedValue([]),
   };
-  const service: AutomationService = Object.assign(Object.create(AutomationService.prototype), {
-    findPairedJob: async () => null,
-    subRepo, jobRepo, eventRepo: { create: (e: object) => e, save: jest.fn() },
-    checkEligibility: async () => ({ ok: true, mode: 'active' }),
-    requireAnime: async () => ({ id: 'anime' }),
-  });
-  const body = { telegram_chat_id: '1', telegram_message_id: 2,
-    original_file_name: 'Title - 02 [Shiori].ass', anime_id: 'anime', episode_number: 2 };
+  const service: AutomationService = Object.assign(
+    Object.create(AutomationService.prototype),
+    {
+      findPairedJob: async () => null,
+      subRepo,
+      jobRepo,
+      eventRepo: { create: (e: object) => e, save: jest.fn() },
+      checkEligibility: async () => ({ ok: true, mode: 'active' }),
+      requireAnime: async () => ({ id: 'anime' }),
+    },
+  );
+  const body = {
+    telegram_chat_id: '1',
+    telegram_message_id: 2,
+    original_file_name: 'Title - 02 [Shiori].ass',
+    anime_id: 'anime',
+    episode_number: 2,
+  };
   const result = await service.ingestSubtitleSubmission(body, true);
-  expect(result.job).toMatchObject({ test_mode: true, state: 'ELIGIBLE', idempotency_key: 'test:sub' });
+  expect(result.job).toMatchObject({
+    test_mode: true,
+    state: 'ELIGIBLE',
+    idempotency_key: 'test:sub',
+  });
   expect(jobRepo.find).not.toHaveBeenCalled();
-  await expect(service.ingestSubtitleSubmission(body)).rejects.toThrow('Duplicate test');
+  await expect(service.ingestSubtitleSubmission(body)).rejects.toThrow(
+    'Duplicate test',
+  );
   await service.claimJobs('real', 1);
   await service.claimJobs('test', 1, true);
-  const filters = jobRepo.find.mock.calls.map(([opts]) => opts.where[0].idempotencyKey);
+  const filters = jobRepo.find.mock.calls.map(
+    ([opts]) => opts.where[0].idempotencyKey,
+  );
   for (const [opts] of jobRepo.find.mock.calls) {
     expect(opts.where[0].state.value).not.toContain('WAITING_FOR_RELEASE');
     expect(opts.where[1].state).toBe('WAITING_FOR_RELEASE');
     expect(opts.where[1].idempotencyKey).toEqual(opts.where[0].idempotencyKey);
     // TypeORM needs whitespace before the JSON operator to quote the table alias.
-    expect(opts.where[1].progress.getSql('Job.progress')).toContain("Job.progress ->> 'nyaa_next_at'");
+    expect(opts.where[1].progress.getSql('Job.progress')).toContain(
+      "Job.progress ->> 'nyaa_next_at'",
+    );
   }
-  expect(filters.map(f => f.type)).toEqual(['not', 'like']);
+  expect(filters.map((f) => f.type)).toEqual(['not', 'like']);
   expect(filters[1].value).toBe('test:%');
 });
 
 describe('scheduled release search', () => {
   const clock = Date.now();
-  const progress = { nyaa_wait_started_at: clock, nyaa_next_at: clock + 120000,
-    nyaa_misses: 6, judas_seen_at: clock };
+  const progress = {
+    nyaa_wait_started_at: clock,
+    nyaa_next_at: clock + 120000,
+    nyaa_misses: 6,
+    judas_seen_at: clock,
+  };
   it('resumes the same test job on demand without restarting the grace window', async () => {
-    const {service, job} = setup('SEARCHING');
-    Object.assign(job, {idempotencyKey:'test:episode',claimedBy:'old'});
-    await service.workerProgress(job.id,{state:'WAITING_FOR_RELEASE',progress,test_mode:true});
-    expect(job).toMatchObject({state:'WAITING_FOR_RELEASE',claimedBy:null});
+    const { service, job } = setup('SEARCHING');
+    Object.assign(job, { idempotencyKey: 'test:episode', claimedBy: 'old' });
+    await service.workerProgress(job.id, {
+      state: 'WAITING_FOR_RELEASE',
+      progress,
+      test_mode: true,
+    });
+    expect(job).toMatchObject({
+      state: 'WAITING_FOR_RELEASE',
+      claimedBy: null,
+    });
     await service.retryJob(job.id);
-    expect(job).toMatchObject({state:'ELIGIBLE',idempotencyKey:'test:episode',
-      progress:{nyaa_next_at:0,judas_seen_at:clock,nyaa_misses:6}});
+    expect(job).toMatchObject({
+      state: 'ELIGIBLE',
+      idempotencyKey: 'test:episode',
+      progress: { nyaa_next_at: 0, judas_seen_at: clock, nyaa_misses: 6 },
+    });
   });
   it('supports manual selection and cancellation but never produces a test publication', async () => {
-    const {service,job}=setup('WAITING_FOR_RELEASE');
-    Object.assign(job,{idempotencyKey:'test:episode',progress});
-    await expect(service.workerProgress(job.id,{state:'SEARCHING'})).rejects.toThrow('mode mismatch');
-    await expect(service.transitionJob(job.id,'PUBLISHED')).rejects.toThrow();
-    await service.selectRelease(job.id,{magnet:'manual'});
-    expect(job).toMatchObject({state:'DOWNLOAD_QUEUED',selectedMagnet:'manual'});
-    const other=setup('WAITING_FOR_RELEASE');
+    const { service, job } = setup('WAITING_FOR_RELEASE');
+    Object.assign(job, { idempotencyKey: 'test:episode', progress });
+    await expect(
+      service.workerProgress(job.id, { state: 'SEARCHING' }),
+    ).rejects.toThrow('mode mismatch');
+    await expect(service.transitionJob(job.id, 'PUBLISHED')).rejects.toThrow();
+    await service.selectRelease(job.id, { magnet: 'manual' });
+    expect(job).toMatchObject({
+      state: 'DOWNLOAD_QUEUED',
+      selectedMagnet: 'manual',
+    });
+    const other = setup('WAITING_FOR_RELEASE');
     await other.service.cancelJob(other.job.id);
-    await expect(other.service.transitionJob(other.job.id,'SEARCHING')).rejects.toThrow();
+    await expect(
+      other.service.transitionJob(other.job.id, 'SEARCHING'),
+    ).rejects.toThrow();
   });
-  it('rejects a missing deadline',async()=>{
-    const {service,job}=setup('SEARCHING');
-    await expect(service.workerProgress(job.id,{state:'WAITING_FOR_RELEASE'})).rejects.toThrow('Invalid release schedule');
+  it('rejects a missing deadline', async () => {
+    const { service, job } = setup('SEARCHING');
+    await expect(
+      service.workerProgress(job.id, { state: 'WAITING_FOR_RELEASE' }),
+    ).rejects.toThrow('Invalid release schedule');
   });
 });

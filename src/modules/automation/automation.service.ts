@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   BadRequestException,
   Injectable,
@@ -630,6 +631,7 @@ export class AutomationService {
   ) {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
+    if(job.progress?.publication)throw new BadRequestException('Use review actions');
     if (toState === 'TEST_COMPLETED' && (!isTest(job) || !opts.patch?.progress?.test_preview)) {
       throw new BadRequestException('Test preview required');
     }
@@ -643,6 +645,7 @@ export class AutomationService {
     }
     if (
       ['DRAFT_QUEUED', 'AWAITING_APPROVAL'].includes(toState) &&
+      !(toState === 'DRAFT_QUEUED' && opts.patch?.progress?.publication) &&
       !(opts.patch?.draftId === undefined ? job.draftId : opts.patch.draftId)
     ) {
       throw new BadRequestException('Channel draft required for approval');
@@ -672,6 +675,7 @@ export class AutomationService {
       }),
     );
     const skipLive =
+      Boolean(job.progress?.publication) ||
       opts.skipAdminNotify ||
       (from === 'WAITING_FOR_RELEASE' && toState === 'SEARCHING') ||
       from === toState ||
@@ -706,6 +710,7 @@ export class AutomationService {
   async deleteJob(id: string) {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
+    if(job.progress?.publication)throw new BadRequestException('Keep publication history');
     await this.jobRepo.remove(job);
     return { ok: true as const, id };
   }
@@ -713,16 +718,17 @@ export class AutomationService {
   async retryJob(id: string) {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
+    if(job.progress?.publication)throw new BadRequestException('Use review actions');
     // Recover older jobs left awaiting approval without a usable draft.
     if (job.state === 'AWAITING_APPROVAL' && !job.draftId && job.downloadLink) {
       await this.transitionJob(id, 'NEEDS_REVIEW', {
         message: 'missing channel draft',
         patch: { errorCode: 'draft_failed' },
       });
-      return this.queueLinkedDraft(job, job.downloadLink, true);
+      return this.queueLinkedDraft(job, job.downloadLink);
     }
     if (job.state === 'NEEDS_REVIEW' && job.errorCode === 'draft_failed' && job.downloadLink) {
-      return this.queueLinkedDraft(job, job.downloadLink, true);
+      return this.queueLinkedDraft(job, job.downloadLink);
     }
     if (
       ![
@@ -1480,6 +1486,7 @@ export class AutomationService {
       }));
 
     if (job) {
+      if(job.progress?.publication)throw new BadRequestException('Keep publication history');
       // Includes PUBLISHED/CANCELLED — force a fresh ELIGIBLE run on the same row
       // (createJobFromSubtitle would no-op on the existing idempotency key).
       job = await this.resetJobToEligible(
@@ -1653,6 +1660,7 @@ export class AutomationService {
     });
     const inheritedMessages: Record<string, number> = {};
     for (const j of open) {
+      if(j.progress?.publication) return {job:j,reattached:true};
       const live = (j.progress?.tg_live ?? {}) as Record<string, unknown>;
       const msgs = live.messages;
       if (msgs && typeof msgs === 'object') {
@@ -1837,6 +1845,8 @@ export class AutomationService {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
 
+    if (job.progress?.publication || body.progress && 'publication' in Object(body.progress))
+      throw new BadRequestException('Publication is server managed');
     if (body.state === 'TEST_COMPLETED' || job.state === 'TEST_COMPLETED') {
       throw new BadRequestException('Test completion is server managed');
     }
@@ -1901,13 +1911,13 @@ export class AutomationService {
       }
     }
 
-    if (body.state === 'LINKED' && body.download_link && (isTest(job) || body.create_draft !== false)) {
+    if (body.state === 'LINKED' && body.download_link) {
       result = await this.queueLinkedDraft(job, body.download_link);
     }
     return { ok: true as const, job: result };
   }
 
-  private async queueLinkedDraft(job: AutomationJob, link: string, retry = false) {
+  private async queueLinkedDraft(job: AutomationJob, link: string) {
     const id = job.id;
     try {
       if (isTest(job)) {
@@ -1922,31 +1932,15 @@ export class AutomationService {
               test_poster: rendered.poster ?? null, test_completed_at: new Date().toISOString() } },
         });
       }
-      const preview = retry
-        ? await this.channelDrafts.createFromEpisode(job.animeId, Number(job.episodeNumber), {
-            softsubLink: link,
-          })
-        : (await this.channelDrafts.completeSoftsub({
-            anime_id: job.animeId,
-            episode_number: Number(job.episodeNumber),
-            download_link: link,
-            create_draft: true,
-          })).draft;
-      if (preview.skipped || !preview.draft?.id) {
-        throw new Error(preview.reason || 'missing_draft_id');
-      }
-      const progress = { ...job.progress };
-      delete progress.publish_requested_at;
-      delete progress.publish_claimed_at;
-      await this.transitionJob(id, 'DRAFT_QUEUED', {
-        message: 'channel draft queued',
-        patch: {
-          draftId: preview.draft.id,
-          downloadLink: link,
-          errorCode: null,
-          errorMessage: null,
-          ...(retry ? { progress } : {}),
-        },
+      // Render against the existing archive link without exposing an episode or a legacy publishable draft.
+      const rendered = await this.channelDrafts.createFromEpisode(job.animeId, Number(job.episodeNumber), {testLink:link});
+      if(!rendered.preview || !rendered.poster?.media_id)throw new Error(rendered.reason==='test_preview'?'missing_channel_poster':rendered.reason||'missing_preview');
+      const latest=await this.jobRepo.findOne({where:{id}});
+      if(!latest?.archiveFileKey || !link.endsWith('get_'+latest.archiveFileKey))throw new Error('archive_key_mismatch');
+      return await this.transitionJob(id,'DRAFT_QUEUED',{
+        message:'در صف پیش‌نمایش خصوصی',
+        patch:{draftId:null,downloadLink:link,errorCode:null,errorMessage:null,
+          progress:{...latest.progress,publication:{id:randomUUID(),phase:'preview',caption:rendered.preview,poster:rendered.poster}}},
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1956,7 +1950,7 @@ export class AutomationService {
         patch: { draftId: null, errorCode: 'draft_failed', errorMessage: msg, downloadLink: link },
       });
     }
-    return this.transitionJob(id, 'AWAITING_APPROVAL', { message: 'awaiting admin approval' });
+
   }
 
   // ── helpers ─────────────────────────────────────────────────────
@@ -2388,7 +2382,9 @@ export class AutomationService {
           : 0;
         job.progress = { ...(job.progress ?? {}), tg_live: live };
         job.updatedAt = new Date();
-        await this.jobRepo.save(job);
+        await this.jobRepo.createQueryBuilder().update(AutomationJob)
+          .set({progress:()=> "jsonb_set(progress, '{tg_live}', CAST(:live AS jsonb))"})
+          .where("id = :id AND progress->'tg_live'->>'rev' = :rev",{id,rev:String(currentRev),live:JSON.stringify(live)}).execute();
       }
       return { ok: true as const, released: true as const };
     }
@@ -2412,7 +2408,9 @@ export class AutomationService {
       live.delivered_rev = Math.min(ackRev, currentRev || ackRev);
     }
     job.progress = { ...(job.progress ?? {}), tg_live: live };
-    await this.jobRepo.save(job);
+    await this.jobRepo.createQueryBuilder().update(AutomationJob)
+          .set({progress:()=> "jsonb_set(progress, '{tg_live}', CAST(:live AS jsonb))"})
+          .where("id = :id AND progress->'tg_live'->>'rev' = :rev",{id,rev:String(currentRev),live:JSON.stringify(live)}).execute();
     return { ok: true as const, delivered_rev: live.delivered_rev };
   }
 

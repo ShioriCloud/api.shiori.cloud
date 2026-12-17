@@ -1,0 +1,217 @@
+import { DataSource, EntitySchema } from 'typeorm';
+import {
+  Anime,
+  AnimeEpisode,
+  AutomationJob,
+  AutomationJobEvent,
+} from '../../entities';
+import { ProductionReviewService } from './production-review.service';
+
+// Run with a fresh local PostgreSQL test database only. Never use app connection settings.
+const settings = {
+  PREMIUM_PUBLISH_WORKER: 'worker',
+  PREMIUM_TEST_CHANNEL: '-100111',
+  PREMIUM_PUBLISH_CHANNEL: '-100222',
+  SHIORI_REVIEW_SECRET: 'x'.repeat(32),
+  SHIORI_WORKER_REVIEW_SECRET: 'y'.repeat(32),
+  'telegram.adminUserId': '123',
+};
+const notify = { notifyEpisodeRelease: jest.fn() };
+const service = (db?: DataSource) =>
+  new ProductionReviewService(
+    db!,
+    { get: (k: keyof typeof settings) => settings[k] } as any,
+    notify as any,
+  );
+it('separates admin, bot and worker privileges', () => {
+  const s = service();
+  expect(() => s.checkBot(settings.SHIORI_REVIEW_SECRET, '124')).toThrow();
+  expect(() =>
+    s.checkBot(settings.SHIORI_WORKER_REVIEW_SECRET, '123'),
+  ).toThrow();
+  expect(() => s.checkWorker(settings.SHIORI_REVIEW_SECRET)).toThrow();
+  s.checkBot(settings.SHIORI_REVIEW_SECRET, '123');
+});
+
+(process.env.SHIORI_REVIEW_PG_TEST === '1' ? describe : describe.skip)(
+  'isolated publication database',
+  () => {
+    const id = { type: 'uuid', primary: true, generated: 'uuid' };
+    const animeId = { type: 'uuid', name: 'anime_id' };
+    const episodeNumber = { type: 'numeric', name: 'episode_number' };
+    const schema = (target: any, columns: any, extra = {}) =>
+      new EntitySchema({
+        target,
+        name: target.name,
+        columns: { id, ...columns },
+        ...extra,
+      });
+    const db = new DataSource({
+      type: 'postgres',
+      url: 'postgres://postgres@127.0.0.1:55374/shiori_review_test',
+      synchronize: true,
+      entities: [
+        schema(
+          Anime,
+          {
+            title: { type: 'text' },
+            ...Object.fromEntries(
+              ['last_episode_at', 'last_edited_at', 'updated_at'].map((k) => [
+                k,
+                { type: 'timestamptz', nullable: true },
+              ]),
+            ),
+          },
+          { tableName: 'anime' },
+        ),
+        schema(AnimeEpisode, {
+          animeId,
+          episodeNumber,
+          videoFileType: { type: 'text' },
+          downloadLink: { type: 'text' },
+        }),
+        schema(AutomationJobEvent, {
+          jobId: { type: 'uuid' },
+          fromState: { type: 'text' },
+          toState: { type: 'text' },
+          message: { type: 'text' },
+          meta: { type: 'jsonb' },
+        }),
+        schema(
+          AutomationJob,
+          {
+            animeId,
+            episodeNumber,
+            idempotencyKey: { name: 'idempotency_key', type: 'text' },
+            draftId: { type: 'uuid', nullable: true, name: 'draft_id' },
+            progress: { type: 'jsonb' },
+            state: { type: 'text' },
+            archiveFileKey: { type: 'text' },
+            downloadLink: { type: 'text' },
+            updatedAt: {
+              type: 'timestamptz',
+              updateDate: true,
+              name: 'updated_at',
+            },
+          },
+          {
+            relations: {
+              anime: {
+                type: 'many-to-one',
+                target: () => Anime,
+                joinColumn: { name: 'anime_id' },
+              },
+            },
+          },
+        ),
+      ],
+    });
+    const s = service(db);
+    const aid = '9abbeb1a-de0e-4c54-a4e9-9513481dc553';
+    const jobId = '254a7966-574b-4084-8b14-b5c605175b17';
+    beforeAll(async () => {
+      await db.initialize();
+      await db.manager.insert(Anime, { id: aid, title: 'Juukishi' });
+    });
+    afterAll(async () => {
+      if (db.isInitialized) await db.destroy();
+    });
+    it('records manual Juukishi E25 twice without promoting test files or notifying', async () => {
+      await db.manager.insert(AutomationJob, {
+        id: jobId,
+        animeId: aid,
+        episodeNumber: 25,
+        idempotencyKey: 'test:25',
+        state: 'TEST_COMPLETED',
+        progress: { test_preview: 'saved' },
+        archiveFileKey: 'test',
+        downloadLink: 'test',
+      });
+      await db.manager.insert(AnimeEpisode, {
+        animeId: aid,
+        episodeNumber: 25,
+        videoFileType: 'softsub',
+        downloadLink: 'original',
+      });
+      await expect(s.decide(jobId, jobId, 'approve', '123')).rejects.toThrow();
+      await Promise.all(
+        [1, 2].map(() => s.decide(jobId, jobId, 'manual', '123')),
+      );
+      expect(
+        await db.manager.findOneBy(AutomationJob, { id: jobId }),
+      ).toMatchObject({
+        state: 'TEST_COMPLETED',
+        progress: { publication: { phase: 'manual' }, test_preview: 'saved' },
+      });
+      expect(await db.manager.count(AutomationJobEvent)).toBe(1);
+      expect(
+        await db.manager.findOneBy(AnimeEpisode, { animeId: aid }),
+      ).toMatchObject({ downloadLink: 'original' });
+      expect(await s.claim('worker')).toEqual({ item: null });
+      expect(notify.notifyEpisodeRelease).not.toHaveBeenCalled();
+    });
+    it.each(['reject', 'approve', 'manual'] as const)(
+      'private receipt then %s',
+      async (action) => {
+        const episode = 30 + ['reject', 'approve', 'manual'].indexOf(action);
+        const review = crypto.randomUUID();
+        const job = await db.manager.save(
+          AutomationJob,
+          db.manager.create(AutomationJob, {
+            animeId: aid,
+            episodeNumber: episode,
+            idempotencyKey: 'live:' + episode,
+            state: 'DRAFT_QUEUED',
+            progress: { publication: { phase: 'preview', id: review } },
+            archiveFileKey: 'key',
+            downloadLink: 'https://t.me/example?start=get_key',
+          }),
+        );
+        expect((await s.claim('worker')).item?.phase).toBe('preview');
+        await expect(
+          s.decide(job.id, review, 'approve', '123'),
+        ).rejects.toThrow();
+        const receipt = {
+          worker: 'worker',
+          review_id: review,
+          phase: 'preview',
+          message_id: 4,
+          photo_id: '33',
+          channel_id: '-100111',
+        };
+        await s.delivered(job.id, receipt);
+        expect((await s.claim('worker')).item).toBeNull();
+        expect((await s.inbox('123')).items).toHaveLength(1);
+        await s.received(job.id, review, '123');
+        expect((await s.inbox('123')).items).toHaveLength(0);
+        const results = await Promise.allSettled([
+          s.decide(job.id, review, action, '123'),
+          s.botDecision(review, action, '123'),
+        ]);
+        expect(results.filter((x) => x.status === 'fulfilled')).toHaveLength(1);
+        expect(
+          await db.manager.countBy(AnimeEpisode, { episodeNumber: episode }),
+        ).toBe(action === 'reject' ? 0 : 1);
+        const task = await s.claim('worker');
+        if (action !== 'approve') {
+          expect(task.item).toBeNull();
+          return;
+        }
+        expect(task.item?.preview_id).toBe(4);
+        expect(notify.notifyEpisodeRelease).not.toHaveBeenCalled();
+        const final = {
+          ...receipt,
+          phase: 'approved',
+          channel_id: '-100222',
+          message_id: 8,
+        };
+        await expect(
+          s.delivered(job.id, { ...final, photo_id: '99' }),
+        ).rejects.toThrow();
+        await s.delivered(job.id, final);
+        await expect(s.delivered(job.id, final)).rejects.toThrow();
+        expect(notify.notifyEpisodeRelease).toHaveBeenCalledTimes(1);
+      },
+    );
+  },
+);

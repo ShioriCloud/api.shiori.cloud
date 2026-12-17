@@ -1,3 +1,6 @@
+import { ProductionReviewController } from './production-review.controller';
+import { ProductionReviewService } from './production-review.service';
+import { NotificationsAdminModule } from '../notifications-admin/notifications-admin.module';
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import {
@@ -16,6 +19,7 @@ import { AutomationBotController } from './automation-bot.controller';
 
 @Module({
   imports: [
+    NotificationsAdminModule,
     PortalAuthModule,
     BotModule,
     TypeOrmModule.forFeature([
@@ -27,8 +31,12 @@ import { AutomationBotController } from './automation-bot.controller';
       SubtitleSubmission,
     ]),
   ],
-  controllers: [AutomationAdminController, AutomationBotController],
-  providers: [AutomationService],
+  controllers: [
+    ProductionReviewController,
+    AutomationAdminController,
+    AutomationBotController,
+  ],
+  providers: [ProductionReviewService, AutomationService],
   exports: [AutomationService],
 })
 export class AutomationModule {}

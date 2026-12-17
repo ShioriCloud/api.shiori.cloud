@@ -38,3 +38,9 @@ For new test jobs, `GET /bot/automation/jobs/:id` returns the rendered HTML in `
 The Windows worker still needs to consume this field before it can send a new poster automatically. It should fetch the approved media by ID from its configured API, preserve private destination checks and reuse the per-job delivery markers. Keep the existing Telegram lookup only for legacy jobs. No test job is promoted to a production draft.
 
 Production drafts retain their selected media ID when settings change. Existing bot clients receive the public image URL in the photo argument `cover_file_id` for media-backed drafts, or the original Telegram file ID for legacy drafts. Publishing a media-backed draft never replaces the bound Telegram template. Old assets remain protected while referenced by an anime or a stored draft.
+
+## انتقال پوسترهای قدیمی
+
+ابزار scripts/import-channel-posters.cjs را با تنظیمات کانتینر API و از مسیر /app اجرا کنید. حالت --plan فقط تعداد قالب‌های قدیمی و موارد باقی‌مانده را می‌خواند. حالت --hotaru فقط پوستر firefly-wedding را وارد می‌کند. پس از تطبیق تصویر واقعی و پیش‌نمایش قسمت ۱۰ با کپشن قبلی، حالت --remaining همراه UUID رسانهٔ تأییدشدهٔ Hotaru و با شرط وجود ۵۳ قالب قابل اجراست.
+
+هر انیمه تراکنش مستقل دارد. ابزار موارد دارای پوستر یا قالب سفارشی را رد می‌کند و در حالت گروهی خطاهای مربوط به عکس نامعتبر یا غیرقابل دریافت را با Skipped ثبت می‌کند. در صورت وجود موارد ردشده کد خروج ۲ است. خطاهای پایگاه داده یا عدم تطابق قالب همچنان اجرا را متوقف می‌کنند. اجرای مجدد موارد تکمیل‌شده را رد می‌کند. شناسهٔ عکس تلگرام برای مراجعات بعدی حفظ می‌شود. تست با node --test scripts/import-channel-posters.test.cjs و POSTER_TEST_URL متصل به PostgreSQL آزمایشی اجرا می‌شود.
