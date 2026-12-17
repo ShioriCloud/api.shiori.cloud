@@ -68,7 +68,7 @@ it('separates admin, bot and worker privileges', () => {
           animeId,
           episodeNumber,
           videoFileType: { type: 'text' },
-          downloadLink: { type: 'text' },
+          downloadLink: { type: 'text', nullable: true },
         }),
         schema(AutomationJobEvent, {
           jobId: { type: 'uuid' },
@@ -130,7 +130,7 @@ it('separates admin, bot and worker privileges', () => {
       await db.manager.insert(AnimeEpisode, {
         animeId: aid,
         episodeNumber: 25,
-        videoFileType: 'softsub',
+        videoFileType: 'free',
         downloadLink: 'original',
       });
       await expect(s.decide(jobId, jobId, 'approve', '123')).rejects.toThrow();
@@ -144,12 +144,67 @@ it('separates admin, bot and worker privileges', () => {
         progress: { publication: { phase: 'manual' }, test_preview: 'saved' },
       });
       expect(await db.manager.count(AutomationJobEvent)).toBe(1);
+      expect(await db.manager.count(AnimeEpisode)).toBe(1);
       expect(
         await db.manager.findOneBy(AnimeEpisode, { animeId: aid }),
-      ).toMatchObject({ downloadLink: 'original' });
+      ).toMatchObject({ videoFileType: 'free', downloadLink: 'original' });
       expect(await s.claim('worker')).toEqual({ item: null });
       expect(notify.notifyEpisodeRelease).not.toHaveBeenCalled();
     });
+    it.each(['softsub', 'hardsub', 'free'])(
+      'manual preserves %s links in both modes',
+      async (videoFileType) => {
+        for (const testMode of [true, false]) {
+          const episodeNumber =
+            40 +
+            ['softsub', 'hardsub', 'free'].indexOf(videoFileType) +
+            (testMode ? 0 : 5);
+          const id = crypto.randomUUID();
+          const state = testMode ? 'TEST_COMPLETED' : 'AWAITING_APPROVAL';
+          const where = { animeId: aid, episodeNumber };
+          await db.manager.insert(AutomationJob, {
+            ...where,
+            id,
+            state,
+            idempotencyKey: (testMode ? 'test:' : 'live:') + episodeNumber,
+            progress: testMode ? {} : { publication: { id, phase: 'ready' } },
+            archiveFileKey: 'new',
+            downloadLink: 'https://t.me/example?start=get_new',
+          });
+          const decide = () => s.decide(id, id, 'manual', '123');
+          if (testMode)
+            await expect(decide()).rejects.toThrow(
+              'Register the real episode first',
+            );
+          if (videoFileType !== 'softsub') {
+            await db.manager.insert(AnimeEpisode, {
+              ...where,
+              videoFileType: 'softsub',
+              downloadLink: null,
+            });
+            if (testMode)
+              await expect(decide()).rejects.toThrow(
+                'Register the real episode first',
+              );
+          }
+          await db.manager.insert(AnimeEpisode, {
+            ...where,
+            videoFileType,
+            downloadLink: 'original',
+          });
+          const rows = () =>
+            db.manager.find(AnimeEpisode, { where, order: { id: 'ASC' } });
+          const before = await rows();
+          await expect(decide()).resolves.toMatchObject({ phase: 'manual' });
+          expect(await rows()).toEqual(before);
+          expect(
+            (await db.manager.findOneByOrFail(AutomationJob, { id })).state,
+          ).toBe(testMode ? 'TEST_COMPLETED' : 'PUBLISHED');
+          expect(await s.claim('worker')).toEqual({ item: null });
+          expect(notify.notifyEpisodeRelease).not.toHaveBeenCalled();
+        }
+      },
+    );
     it.each(['reject', 'approve', 'manual'] as const)(
       'private receipt then %s',
       async (action) => {

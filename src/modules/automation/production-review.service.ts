@@ -388,13 +388,23 @@ export class ProductionReviewService {
         .getOne();
       if (other)
         throw new ConflictException('Episode already published or approved');
-      const ep = await m.findOne(AnimeEpisode, {
-        where: { animeId, episodeNumber, videoFileType: 'softsub' },
-        lock: { mode: 'pessimistic_write' },
-      });
-      if (isTest && !ep?.downloadLink)
+      // A manual post may point to a free or hardsub entry. Never replace
+      // its link or create a second entry just because the archive is softsub.
+      const types =
+        action === 'manual' ? ['softsub', 'hardsub', 'free'] : ['softsub'];
+      const episodes = await m
+        .createQueryBuilder(AnimeEpisode, 'ep')
+        .where({ animeId, episodeNumber })
+        .andWhere('ep.videoFileType IN (:...types)', { types })
+        .orderBy('ep.id', 'ASC')
+        .setLock('pessimistic_write')
+        .getMany();
+      const linked = episodes.find((row) => row.downloadLink?.trim());
+      const ep =
+        linked ?? episodes.find((row) => row.videoFileType === 'softsub');
+      if (isTest && !linked)
         throw new ConflictException('Register the real episode first');
-      if (!isTest) {
+      if (!isTest && (action !== 'manual' || !linked)) {
         if (
           !j.downloadLink ||
           !j.archiveFileKey ||
