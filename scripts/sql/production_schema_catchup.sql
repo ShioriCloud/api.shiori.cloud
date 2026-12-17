@@ -317,6 +317,12 @@ CREATE TABLE IF NOT EXISTS channel_post_drafts (
 CREATE INDEX IF NOT EXISTS idx_channel_post_drafts_anime_created
   ON channel_post_drafts (anime_id, created_at DESC);
 
+ALTER TABLE anime
+  ADD COLUMN IF NOT EXISTS channel_poster_media_id uuid REFERENCES media_assets(id) ON DELETE RESTRICT,
+  ADD COLUMN IF NOT EXISTS channel_caption_template text;
+ALTER TABLE channel_post_drafts
+  ADD COLUMN IF NOT EXISTS poster_media_id uuid REFERENCES media_assets(id) ON DELETE RESTRICT;
+
 -- Support tickets (mini-app ↔ admin portal)
 CREATE TABLE IF NOT EXISTS support_tickets (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

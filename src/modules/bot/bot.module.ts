@@ -21,9 +21,11 @@ import { BotAuthGuard } from './bot-auth.guard';
 import { BotController } from './bot.controller';
 import { BotService } from './bot.service';
 import { ChannelDraftsService } from './channel-drafts.service';
+import { MediaAdminModule } from '../media-admin/media-admin.module';
 
 @Module({
   imports: [
+    MediaAdminModule,
     TypeOrmModule.forFeature([
       BotFile,
       BotFileDownloadEvent,

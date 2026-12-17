@@ -43,6 +43,7 @@ import {
   UserNotification,
 } from '../../entities';
 import { ChannelDraftsService } from '../bot/channel-drafts.service';
+import { hasPublicationTemplate } from '../bot/publication-template';
 import { recordEpisodePublication } from './episode-publication';
 
 type Payload = Record<string, unknown>;
@@ -266,9 +267,7 @@ export class AnimeAdminService {
       video_file_type: normalizeVideoFileType(anime.videoFileType),
       video_resolution: normalizeVideoResolution(anime.videoResolution),
       video_encode: normalizeVideoEncode(anime.videoEncode),
-      has_channel_template: Boolean(
-        anime.channelCoverFileId && anime.channelCaptionHtml,
-      ),
+      has_channel_template: hasPublicationTemplate(anime),
       updated_at: anime.updatedAt?.toISOString?.() ?? null,
       last_edited_at: anime.lastEditedAt?.toISOString?.() ?? null,
       last_edited_by: anime.lastEditedById

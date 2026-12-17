@@ -50,7 +50,7 @@ const premiumEmoji = (name: keyof typeof PREMIUM_EMOJI_FALLBACK) => {
   return `<tg-emoji emoji-id="${id}">${fallback}</tg-emoji>`;
 };
 
-const escapeHtml = (value: string) =>
+export const escapeHtml = (value: string) =>
   String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')

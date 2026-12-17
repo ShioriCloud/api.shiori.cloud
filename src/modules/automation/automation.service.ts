@@ -1814,6 +1814,10 @@ export class AutomationService {
     if (isTest(job) !== (body.test_mode === true)) throw new BadRequestException('Worker mode mismatch');
     const patch: Partial<AutomationJob> = {};
     if (body.progress) {
+      if (typeof body.progress !== 'object' || Array.isArray(body.progress) ||
+          'test_poster' in body.progress || 'test_preview' in body.progress) {
+        throw new BadRequestException('Test preview is server managed');
+      }
       const prevLive = job.progress?.tg_live;
       patch.progress = { ...(job.progress ?? {}), ...body.progress };
       // Worker patches must not wipe the live Telegram card bookkeeping.
@@ -1882,7 +1886,8 @@ export class AutomationService {
         return this.transitionJob(id, 'TEST_COMPLETED', {
           message: 'Test preview ready (admin dashboard only)',
           patch: { draftId: null, errorCode: null, errorMessage: null,
-            progress: { ...latest.progress, test_preview: rendered.preview, test_completed_at: new Date().toISOString() } },
+            progress: { ...latest.progress, test_preview: rendered.preview,
+              test_poster: rendered.poster ?? null, test_completed_at: new Date().toISOString() } },
         });
       }
       const preview = retry

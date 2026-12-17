@@ -77,18 +77,21 @@ export class MediaStorageService implements OnModuleInit {
     }
   }
 
+  imageFileName(file: Express.Multer.File, preferredBaseName?: string): string {
+    this.assertAllowedImage(file);
+    const sourceMimetype = String(file.mimetype ?? '').toLowerCase();
+    const extension = IMAGE_EXTENSION_BY_MIME[sourceMimetype] ?? '.jpg';
+    return preferredBaseName
+      ? `${sanitizeMediaBaseName(preferredBaseName)}${extension}`
+      : `${randomUUID()}${extension}`;
+  }
+
   async saveImage(
     file: Express.Multer.File,
     preferredBaseName?: string,
   ): Promise<SavedImage> {
-    this.assertAllowedImage(file);
-
+    const fileName = this.imageFileName(file, preferredBaseName);
     const sourceMimetype = String(file.mimetype ?? '').toLowerCase();
-    const extension = IMAGE_EXTENSION_BY_MIME[sourceMimetype] ?? '.jpg';
-
-    const fileName = preferredBaseName
-      ? `${sanitizeMediaBaseName(preferredBaseName)}${extension}`
-      : `${randomUUID()}${extension}`;
     const storagePath = join('media', fileName).replace(/\\/g, '/');
     const absolutePath = join(this.storageRoot, storagePath);
 

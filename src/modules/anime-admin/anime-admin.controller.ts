@@ -17,12 +17,34 @@ import {
 } from '../portal-auth/portal-auth.guard';
 import { PortalFullAdminGuard } from '../portal-auth/portal-full-admin.guard';
 import { AnimeAdminService } from './anime-admin.service';
+import { ChannelDraftsService } from '../bot/channel-drafts.service';
 
 @ApiTags('Anime Admin')
 @Controller('anime-admin')
 @UseGuards(PortalAuthGuard)
 export class AnimeAdminController {
-  constructor(private readonly animeAdminService: AnimeAdminService) {}
+  constructor(
+    private readonly animeAdminService: AnimeAdminService,
+    private readonly drafts: ChannelDraftsService,
+  ) {}
+
+  @Get('anime/:animeId/channel-template')
+  @UseGuards(PortalFullAdminGuard)
+  getChannelTemplate(@Param('animeId') id: string) {
+    return this.drafts.getPublicationTemplate(id);
+  }
+
+  @Put('anime/:animeId/channel-template')
+  @UseGuards(PortalFullAdminGuard)
+  putChannelTemplate(@Param('animeId') id: string, @Body() body: Record<string, unknown>) {
+    return this.drafts.setPublicationTemplate(id, body);
+  }
+
+  @Post('anime/:animeId/channel-template/preview')
+  @UseGuards(PortalFullAdminGuard)
+  previewChannelTemplate(@Param('animeId') id: string, @Body() body: { episode_number?: number }) {
+    return this.drafts.previewPublication(id, body?.episode_number);
+  }
 
   @Get('mal/search')
   @ApiOperation({

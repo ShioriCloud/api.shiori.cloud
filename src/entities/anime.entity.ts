@@ -14,6 +14,7 @@ import { AnimeSubtitle } from './anime-subtitle.entity';
 import { AnimeSubtitlePack } from './anime-subtitle-pack.entity';
 import { AnimeTranslatorLink } from './anime-translator-link.entity';
 import { TelegramUser } from './telegram-user.entity';
+import { MediaAsset } from './media-asset.entity';
 
 @Entity('anime')
 @Index('idx_anime_year_season', ['year', 'season'])
@@ -154,6 +155,17 @@ export class Anime {
   /** Encode label: `x264` | `x265` | `x265_10bit` | `bluray` */
   @Column({ type: 'text', name: 'video_encode', default: 'x265_10bit' })
   videoEncode: string;
+
+  // Independent of both the catalog cover and the Telegram binding.
+  @Column({ type: 'uuid', name: 'channel_poster_media_id', nullable: true })
+  channelPosterMediaId: string | null;
+
+  @ManyToOne(() => MediaAsset, { nullable: true, onDelete: 'RESTRICT' })
+  @JoinColumn({ name: 'channel_poster_media_id' })
+  channelPoster?: MediaAsset | null;
+
+  @Column({ type: 'text', name: 'channel_caption_template', nullable: true })
+  channelCaptionTemplate: string | null;
 
   /** Telegram file_id for channel post cover (bound template). */
   @Column({ type: 'text', name: 'channel_cover_file_id', nullable: true })

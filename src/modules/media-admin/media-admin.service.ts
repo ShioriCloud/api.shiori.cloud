@@ -1,8 +1,12 @@
 import { randomUUID } from 'crypto';
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { MediaAsset } from '../../entities';
+import { Anime, ChannelPostDraft, MediaAsset } from '../../entities';
 import { ListMediaQueryDto, UpdateMediaDto } from './media-admin.dto';
 import { MediaStorageService } from './media-storage.service';
 
@@ -135,14 +139,24 @@ export class MediaAdminService {
     preferredName?: string,
   ): Promise<MediaAssetRow> {
     const trimmedName = preferredName?.trim() || undefined;
-    const saved = await this.storage.saveImage(file, trimmedName);
-
-    const existing = trimmedName
-      ? await this.findByPreferredFileName(
-          saved.fileName.replace(/\.[^.]+$/, ''),
-          saved.fileName,
-        )
+    const name = trimmedName && this.storage.imageFileName(file, trimmedName);
+    const existing = name
+      ? await this.findByPreferredFileName(name.replace(/\.[^.]+$/, ''), name)
       : null;
+
+    // Named uploads normally replace the bytes in place. Keep approved artwork stable.
+    if (
+      existing &&
+      ((await this.mediaRepo.manager.existsBy(Anime, {
+        channelPosterMediaId: existing.id,
+      })) ||
+        (await this.mediaRepo.manager.existsBy(ChannelPostDraft, {
+          posterMediaId: existing.id,
+        })))
+    ) {
+      throw new ConflictException('Poster in use. Upload with a new name.');
+    }
+    const saved = await this.storage.saveImage(file, trimmedName);
 
     if (existing) {
       if (
@@ -203,11 +217,23 @@ export class MediaAdminService {
     return this.mapRow(saved);
   }
 
+  publicUrl(id: string): string {
+    return this.storage.getPublicUrl(id);
+  }
+
   async delete(id: string): Promise<void> {
     const asset = await this.mediaRepo.findOne({ where: { id } });
     if (!asset) throw new NotFoundException('media not found');
 
+    // Let PostgreSQL enforce poster references before removing any bytes.
+    try {
+      await this.mediaRepo.delete({ id });
+    } catch (error) {
+      if ((error as { code?: string }).code === '23503') {
+        throw new ConflictException('Media is still in use');
+      }
+      throw error;
+    }
     await this.storage.deleteFile(asset.storagePath);
-    await this.mediaRepo.delete({ id });
   }
 }

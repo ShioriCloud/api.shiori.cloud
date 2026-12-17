@@ -8,6 +8,11 @@ import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
 import { recordEpisodePublication } from '../anime-admin/episode-publication';
+import { MediaAdminService } from '../media-admin/media-admin.service';
+import {
+  DEFAULT_CHANNEL_TEMPLATE, hasPublicationTemplate, parsePublication,
+  publicationSource, renderPublicationText,
+} from './publication-template';
 import {
   Anime,
   AnimeEpisode,
@@ -62,7 +67,61 @@ export class ChannelDraftsService {
     @InjectRepository(AutomationJobEvent)
     private readonly automationEventRepo: Repository<AutomationJobEvent>,
     private readonly config: ConfigService,
+    private readonly media: MediaAdminService,
   ) {}
+
+  private async publicationPoster(anime: Anime) {
+    const id = anime.channelPosterMediaId;
+    if (!id) return null;
+    const asset = await this.media.getEntityForServe(id);
+    if (!['image/jpeg', 'image/jpg', 'image/png'].includes(asset.mimetype) ||
+        Number(asset.size) > 10 * 1024 * 1024) {
+      throw new BadRequestException('Channel poster requires JPEG or PNG up to 10 MiB');
+    }
+    return { media_id: id, url: this.media.publicUrl(id), mime_type: asset.mimetype };
+  }
+
+  private async publicationDto(anime: Anime) {
+    const ready = hasPublicationTemplate(anime);
+    return {
+      anime_id: anime.id,
+      ready,
+      poster: await this.publicationPoster(anime),
+      poster_source: anime.channelPosterMediaId ? 'media' : anime.channelCoverFileId ? 'telegram' : null,
+      caption_source: ready ? publicationSource(anime) : null,
+      caption_template: anime.channelCaptionTemplate ?? null,
+      default_template: DEFAULT_CHANNEL_TEMPLATE,
+      legacy_caption_html: anime.channelCaptionHtml ?? null,
+      has_legacy_template: Boolean(anime.channelCoverFileId && anime.channelCaptionHtml),
+    };
+  }
+
+  async getPublicationTemplate(ref: string) {
+    return this.publicationDto(await this.resolveAnime(ref));
+  }
+
+  async setPublicationTemplate(ref: string, body: Record<string, unknown>) {
+    const anime = await this.resolveAnime(ref);
+    const changes = parsePublication(body, anime);
+    const result = await this.publicationDto(Object.assign(anime, changes));
+    // Never write a stale copy of the Telegram binding or catalog cover.
+    await this.animeRepo.update(anime.id, { ...changes, updatedAt: new Date() });
+    return result;
+  }
+
+  async previewPublication(ref: string, episode = 1) {
+    if (!Number.isSafeInteger(episode) || episode < 1) {
+      throw new BadRequestException('Invalid episode_number');
+    }
+    const anime = await this.resolveAnime(ref);
+    const sampleLink = buildMiniAppEpisodesUrl(this.miniAppBotUsername(), anime.slug || anime.id);
+    // Same read-only renderer as a test job, with a sample link instead of an upload.
+    return this.createFromEpisode(anime.id, episode, { testLink: sampleLink });
+  }
+
+  private draftCover(draft: ChannelPostDraft) {
+    return draft.posterMediaId ? this.media.publicUrl(draft.posterMediaId) : draft.coverFileId;
+  }
 
   private async resolveAnime(idOrSlug: string): Promise<Anime> {
     const key = String(idOrSlug ?? '').trim();
@@ -207,7 +266,8 @@ export class ChannelDraftsService {
       anime_title: anime?.title ?? null,
       episode_number: draft.episodeNumber,
       proposed_caption: draft.proposedCaption,
-      cover_file_id: draft.coverFileId,
+      cover_file_id: this.draftCover(draft),
+      poster_media_id: draft.posterMediaId ?? null,
       status: draft.status,
       admin_preview_message_id: draft.adminPreviewMessageId,
       admin_preview_chat_id: draft.adminPreviewChatId,
@@ -362,6 +422,7 @@ export class ChannelDraftsService {
         'a.year',
         'a.coverImage',
         'a.channelCoverFileId',
+        'a.channelPosterMediaId',
         'a.channelCaptionHtml',
       ])
       .where(
@@ -379,9 +440,7 @@ export class ChannelDraftsService {
         title: a.title,
         year: a.year,
         cover_image: a.coverImage,
-        has_channel_template: Boolean(
-          a.channelCoverFileId && a.channelCaptionHtml,
-        ),
+        has_channel_template: hasPublicationTemplate(a),
       })),
     };
   }
@@ -425,8 +484,7 @@ export class ChannelDraftsService {
 
     const candidates = await this.animeRepo
       .createQueryBuilder('a')
-      .where('a.channelCaptionHtml IS NOT NULL')
-      .andWhere("a.channelCaptionHtml <> ''")
+      .where("(a.channelCaptionHtml <> '' OR a.channelPosterMediaId IS NOT NULL)")
       .getMany();
 
     const cap = caption.toLowerCase();
@@ -532,7 +590,7 @@ export class ChannelDraftsService {
 
     // Auto-reject undeliverable rows so they cannot clog the queue forever.
     const undeliverable = drafts.filter(
-      (d) => !d.coverFileId || !String(d.proposedCaption ?? '').trim(),
+      (d) => !this.draftCover(d) || !String(d.proposedCaption ?? '').trim(),
     );
     if (undeliverable.length) {
       await this.draftRepo
@@ -549,7 +607,7 @@ export class ChannelDraftsService {
 
     const recipients = await this.resolvePreviewRecipientIds();
     const deliverable = drafts.filter(
-      (d) => d.coverFileId && String(d.proposedCaption ?? '').trim(),
+      (d) => this.draftCover(d) && String(d.proposedCaption ?? '').trim(),
     );
 
     return {
@@ -629,13 +687,13 @@ export class ChannelDraftsService {
     draft.publishedMessageId = messageId;
     await this.draftRepo.save(draft);
 
-    anime.channelCaptionHtml = draft.proposedCaption;
-    if (cover) anime.channelCoverFileId = cover;
-    // Keep bind template chat/message as the copy source. Overwriting them with
-    // a bot sendPhoto post (or a different publish channel) drops premium emoji
-    // on the next publish.
-    anime.updatedAt = new Date();
-    await this.animeRepo.save(anime);
+    // A media-backed post must never replace a reusable Telegram binding.
+    if (!draft.posterMediaId && !anime.channelPosterMediaId) {
+      anime.channelCaptionHtml = draft.proposedCaption;
+      if (cover) anime.channelCoverFileId = cover;
+      anime.updatedAt = new Date();
+      await this.animeRepo.save(anime);
+    }
 
     // Close linked softsub automation job if any
     const job = await this.automationJobRepo.findOne({
@@ -677,7 +735,7 @@ export class ChannelDraftsService {
     const anime = await this.animeRepo.findOne({ where: { id: animeId } });
     if (!anime) throw new NotFoundException('Anime not found');
 
-    if (!anime.channelCoverFileId || !anime.channelCaptionHtml) {
+    if (!hasPublicationTemplate(anime)) {
       this.logger.log(
         `channel draft skipped (no template) anime=${animeId} ep=${episodeNumber}`,
       );
@@ -689,6 +747,9 @@ export class ChannelDraftsService {
       };
     }
 
+    const poster = await this.publicationPoster(anime);
+    const useBoundCaption = publicationSource(anime) === 'telegram';
+    const boundCaption = useBoundCaption ? anime.channelCaptionHtml! : '';
     const episode = opts?.testLink !== undefined
       ? { episodeNumber, videoFileType: 'softsub' as const, downloadLink: opts.testLink }
       : await this.episodeRepo.findOne({
@@ -726,7 +787,7 @@ export class ChannelDraftsService {
     }
 
     const focus = Number(episodeNumber);
-    const startAfter = getMaxPackedEpisodeEnd(anime.channelCaptionHtml);
+    const startAfter = getMaxPackedEpisodeEnd(boundCaption);
     if (startAfter > 0) {
       this.logger.log(
         `channel draft cour window anime=${animeId} ep=${episodeNumber} startAfter=${startAfter}`,
@@ -785,9 +846,9 @@ export class ChannelDraftsService {
     }
 
     const templateHtml = upgradeSeasonEpisodePackEmoji(
-      upgradeKnownEmojisToPremiumHtml(anime.channelCaptionHtml),
+      upgradeKnownEmojisToPremiumHtml(boundCaption),
     );
-    if (opts?.testLink === undefined && templateHtml !== anime.channelCaptionHtml) {
+    if (!poster && opts?.testLink === undefined && templateHtml !== anime.channelCaptionHtml) {
       anime.channelCaptionHtml = templateHtml;
       anime.updatedAt = new Date();
       await this.animeRepo.save(anime);
@@ -795,7 +856,9 @@ export class ChannelDraftsService {
 
     const proposedCaption = repairHtmlCaption(
       upgradeSeasonEpisodePackEmoji(
-        replaceEpisodeLinesInCaption(templateHtml, episodeLines),
+        useBoundCaption
+          ? replaceEpisodeLinesInCaption(templateHtml, episodeLines)
+          : upgradeKnownEmojisToPremiumHtml(renderPublicationText(anime, episodeLines)),
       ),
     );
 
@@ -811,7 +874,7 @@ export class ChannelDraftsService {
 
     if (opts?.testLink !== undefined) {
       return { skipped: true as const, reason: 'test_preview', preview: proposedCaption,
-        anime_id: animeId, episode_number: episodeNumber };
+        anime_id: animeId, episode_number: episodeNumber, poster };
     }
 
     // A different episode may still be awaiting approval.
@@ -836,7 +899,8 @@ export class ChannelDraftsService {
         animeId,
         episodeNumber,
         proposedCaption,
-        coverFileId: anime.channelCoverFileId,
+        coverFileId: poster ? null : anime.channelCoverFileId,
+        posterMediaId: poster?.media_id ?? null,
         status: 'pending',
         adminPreviewChatId:
           primaryAdminId != null ? String(primaryAdminId) : null,
@@ -940,11 +1004,11 @@ export class ChannelDraftsService {
       );
     }
 
-    const cover = draft.coverFileId || anime.channelCoverFileId;
+    const cover = this.draftCover(draft) || anime.channelCoverFileId;
     if (!cover) throw new BadRequestException('cover file id missing');
 
-    const sourceChatId = String(anime.channelId ?? '').trim();
-    const sourceMessageId = String(anime.channelLatestMessageId ?? '').trim();
+    const sourceChatId = draft.posterMediaId ? '' : String(anime.channelId ?? '').trim();
+    const sourceMessageId = draft.posterMediaId ? '' : String(anime.channelLatestMessageId ?? '').trim();
 
     return {
       needs_bot_send: true as const,

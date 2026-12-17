@@ -10,6 +10,8 @@ import {
 import { Anime } from './anime.entity';
 import { decimalNumberRequiredTransformer } from './decimal-number.transformer';
 
+import { MediaAsset } from './media-asset.entity';
+
 export type ChannelPostDraftStatus = 'pending' | 'published' | 'rejected';
 
 @Entity('channel_post_drafts')
@@ -34,6 +36,13 @@ export class ChannelPostDraft {
 
   @Column({ type: 'text', name: 'cover_file_id', nullable: true })
   coverFileId: string | null;
+
+  @Column({ type: 'uuid', name: 'poster_media_id', nullable: true })
+  posterMediaId: string | null;
+
+  @ManyToOne(() => MediaAsset, { nullable: true, onDelete: 'RESTRICT' })
+  @JoinColumn({ name: 'poster_media_id' })
+  poster?: MediaAsset | null;
 
   @Column({ type: 'text', default: 'pending' })
   status: ChannelPostDraftStatus;

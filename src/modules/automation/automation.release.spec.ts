@@ -217,6 +217,23 @@ describe('isolated test pipeline', () => {
     await expect(service.requestPublish(job.id)).rejects.toThrow('cannot publish');
   });
 
+  it('keeps the first episode poster with the test caption, independent of worker input', async () => {
+    const {service, job, previews} = testJob();
+    job.episodeNumber = 1;
+    const poster = { media_id: 'photo', url: 'https://media.example/first.jpg' };
+    await expect(service.workerProgress(job.id, {
+      test_mode: true, progress: { test_poster: poster },
+    })).rejects.toThrow('server managed');
+    previews.createFromEpisode.mockResolvedValue({ preview: 'E01', poster });
+    const result = await service.workerProgress(job.id, {
+      test_mode: true, state: 'LINKED', download_link: 'https://t.me/TestBot?start=test',
+    });
+    expect(result.job.state).toBe('TEST_COMPLETED');
+    expect(result.job.progress).toMatchObject({test_preview: 'E01', test_poster: poster});
+    expect(result.job.draft_id).toBeNull();
+    expect(previews.completeSoftsub).not.toHaveBeenCalled();
+  });
+
   it('retries missing templates without invoking production completion', async () => {
     const { service, job, previews } = testJob();
     previews.createFromEpisode.mockResolvedValueOnce({ reason: 'no_channel_template' })
