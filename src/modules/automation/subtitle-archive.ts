@@ -34,7 +34,7 @@ export function episodeKey(filename: string, video = false) {
     .replace(/(\p{L})\.(?=\s|$)/gu, '$1')
     .replace(/(\p{L})[-‐‑–](?=\p{L})/gu, '$1 ')
     .replace(/\s+/g, ' ')
-    .replace(/^bleach sennen kessen-hen p4$/, 'bleach - tybw p4');
+    .replace(/^bleach sennen kessen hen p4$/, 'bleach - tybw p4');
   return name + '#' + Number(match[2]);
 }
 

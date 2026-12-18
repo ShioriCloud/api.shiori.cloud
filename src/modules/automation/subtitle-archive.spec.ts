@@ -84,6 +84,12 @@ it('matches only word-boundary punctuation and rejects ambiguous catalog collisi
       ),
       false,
     );
+  expect(match('BLEACH Sennen Kessen-hen P4', 'Bleach - TYBW P4')).toHaveLength(
+    1,
+  );
+  expect(match('BLEACH Sennen Kessen-hen P4', 'Bleach - TYBW P3')).toHaveLength(
+    0,
+  );
   expect(match('Tantei S2', 'Tantei. S2')).toHaveLength(1);
   expect(match('Santen Sensou-hen', 'Santen Sensou Hen')).toHaveLength(1);
   expect(match('Tantei S2', 'Tantei. S2', 'Tantei S2')).toHaveLength(0);
