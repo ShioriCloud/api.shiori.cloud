@@ -129,11 +129,20 @@ export class AutomationAdminController {
     return this.automation.serializeIntake(s => s.resolveSubtitleSubmission(id, body ?? {}));
   }
 
+  @Post('subtitle-submissions/archive')
+  @UseGuards(PortalAuthGuard)
+  @ApiHeader({ name: 'x-portal-token', required: true })
+  archiveSubmissions(@Req() req: PortalAuthedRequest, @Body() body: {preview?: boolean}) {
+    if (req.portalRole !== 'admin') throw new ForbiddenException();
+    const run = (service: AutomationService) => service.archiveSubmissions(body, req.portalTelegramUserId);
+    return body?.preview === true ? run(this.automation) : this.automation.serializeIntake(run);
+  }
+
   @Post('subtitle-submissions/:id/reject')
   @UseGuards(PortalAuthGuard)
   @ApiHeader({ name: 'x-portal-token', required: true })
   rejectSubmission(@Param('id') id: string) {
-    return this.automation.rejectSubtitleSubmission(id);
+    return this.automation.serializeIntake(s => s.rejectSubtitleSubmission(id));
   }
 
   @Get('configs')

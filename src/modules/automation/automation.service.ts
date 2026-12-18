@@ -1,3 +1,4 @@
+import { subtitleArchive } from './subtitle-archive';
 import { randomUUID } from 'node:crypto';
 import {
   BadRequestException,
@@ -934,6 +935,9 @@ export class AutomationService {
       if (testMode || existing.extractedMeta?.test_mode === true) {
         throw new BadRequestException('Duplicate test submission. Use a new Telegram post.');
       }
+      if (existing.status === 'archived') {
+        return {ok:true as const, duplicate:true as const, submission:this.toSubmissionDto(existing), job:null, reason:'archived'};
+      }
       // A redelivered Telegram update must not reset a live or published job.
       if (existing.animeId && existing.episodeNumber) {
         const paired = await this.findPairedJob(existing);
@@ -1005,6 +1009,10 @@ export class AutomationService {
     }
 
     return this.processMatchedSubmission(submission);
+  }
+
+  archiveSubmissions(body: unknown, actor: string) {
+    return subtitleArchive(this.subRepo, body, actor);
   }
 
   /** List subtitle submissions for admin inbox (ambiguous / ineligible / …). */
@@ -1141,6 +1149,7 @@ export class AutomationService {
   async rejectSubtitleSubmission(id: string) {
     const submission = await this.subRepo.findOne({ where: { id } });
     if (!submission) throw new NotFoundException('Submission not found');
+    if (submission.status === 'archived') throw new BadRequestException('Restore archived submission first');
     submission.status = 'rejected';
     submission.matchNote = submission.matchNote
       ? `${submission.matchNote};rejected_by_admin`
