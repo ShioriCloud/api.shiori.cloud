@@ -69,3 +69,45 @@ it.each(['ambiguous', 'ineligible'])(
     expect(repo.save).toHaveBeenCalledTimes(2);
   },
 );
+
+it('matches only word-boundary punctuation and rejects ambiguous catalog collisions', () => {
+  const match = (name: string, ...titles: string[]) =>
+    previewRows(
+      [{ ...file, originalFileName: name + ' - 14 [Shiori].ass' } as any],
+      titles.map(
+        (title, i) =>
+          ({
+            ...video,
+            animeId: String(i),
+            title: '[Shiori] ' + title + ' - 14 [1080p].mkv',
+          }) as any,
+      ),
+      false,
+    );
+  expect(match('Tantei S2', 'Tantei. S2')).toHaveLength(1);
+  expect(match('Santen Sensou-hen', 'Santen Sensou Hen')).toHaveLength(1);
+  expect(match('Tantei S2', 'Tantei. S2', 'Tantei S2')).toHaveLength(0);
+  expect(match('Show S2', 'Show S3')).toHaveLength(0);
+  expect(match('Show 1.5', 'Show 15')).toHaveLength(0);
+});
+it('permits a previous part only with explicit series membership and matching source', () => {
+  const run = (family: string, source: number) =>
+    previewRows(
+      [
+        {
+          ...file,
+          animeId: 'prior',
+          extractedMeta: { source_episode: source },
+        } as any,
+      ],
+      [video as any],
+      false,
+      new Map([
+        ['prior', 'one'],
+        ['a', family],
+      ]),
+    );
+  expect(run('one', 14)).toHaveLength(1);
+  expect(run('two', 14)).toHaveLength(0);
+  expect(run('one', 1)).toHaveLength(0);
+});

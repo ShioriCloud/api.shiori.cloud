@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { In, Repository } from 'typeorm';
 import { SubtitleSubmission } from '../../entities/subtitle-submission.entity';
+import { AnimeSeriesMember } from '../../entities/anime-series-member.entity';
 import { AnimeEpisode } from '../../entities/anime-episode.entity';
 
 type Event = {
@@ -29,6 +30,9 @@ export function episodeKey(filename: string, video = false) {
   if (!match || Number(match[2]) < 1) return '';
   const name = match[1]
     .toLowerCase()
+    // Only fold punctuation at word boundaries. Keep decimals, S2, Part and OVA.
+    .replace(/(\p{L})\.(?=\s|$)/gu, '$1')
+    .replace(/(\p{L})[-‐‑–](?=\p{L})/gu, '$1 ')
     .replace(/\s+/g, ' ')
     .replace(/^bleach sennen kessen-hen p4$/, 'bleach - tybw p4');
   return name + '#' + Number(match[2]);
@@ -38,6 +42,7 @@ export function previewRows(
   rows: SubtitleSubmission[],
   episodes: AnimeEpisode[],
   restore: boolean,
+  series: ReadonlyMap<string, string> = new Map(),
 ) {
   const catalog = new Map<string, AnimeEpisode[]>();
   for (const ep of episodes) {
@@ -72,7 +77,23 @@ export function previewRows(
       )
         return [];
       const hit = hits[0];
-      if (s.animeId && hit.animeId !== s.animeId) return [];
+      // Intake may have linked a previous part. Only trust a unique release
+      // with the same absolute number inside an explicitly linked series.
+      if (s.animeId && hit.animeId !== s.animeId) {
+        const family = series.get(s.animeId);
+        const source = Number(
+          s.extractedMeta?.source_episode ?? s.episodeNumber,
+        );
+        if (
+          !family ||
+          family !== series.get(hit.animeId) ||
+          !Number.isInteger(source) ||
+          source <= 0 ||
+          !episodeKey(s.originalFileName).endsWith('#' + source) ||
+          !Number(hit.episodeNumber)
+        )
+          return [];
+      }
       episode = hit.id;
       title = hit.title!;
       previous = s.status;
@@ -158,7 +179,18 @@ export async function subtitleArchive(
         where: { videoFileType: In(['free', 'softsub']) },
         order: { id: 'ASC' },
       });
-  const result = previewRows(rows, episodes, restore);
+  const members =
+    restore || !rows.some((s) => s.animeId)
+      ? []
+      : await repo.manager
+          .getRepository(AnimeSeriesMember)
+          .find({ select: { animeId: true, seriesId: true } });
+  const result = previewRows(
+    rows,
+    episodes,
+    restore,
+    new Map(members.map((m) => [m.animeId, m.seriesId])),
+  );
   if (!apply) return { items: result };
   const selected = new Map(items.map((i) => [i.id, i.token]));
   if (
