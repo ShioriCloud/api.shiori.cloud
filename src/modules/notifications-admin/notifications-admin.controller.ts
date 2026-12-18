@@ -45,6 +45,24 @@ export class NotificationsAdminController {
     );
   }
 
+  @Post('broadcast/preview')
+  preview(@Req() req: PortalAuthedRequest, @Body() body: SendBroadcastDto) {
+    return this.notificationsAdminService.sendBroadcast(
+      body,
+      req.portalTelegramUserId,
+      'preview',
+    );
+  }
+
+  @Post('broadcast/self-test')
+  selfTest(@Req() req: PortalAuthedRequest, @Body() body: SendBroadcastDto) {
+    return this.notificationsAdminService.sendBroadcast(
+      body,
+      req.portalTelegramUserId,
+      'self',
+    );
+  }
+
   @Post('broadcast')
   @ApiOperation({ summary: 'Send a broadcast notification to users' })
   sendBroadcast(

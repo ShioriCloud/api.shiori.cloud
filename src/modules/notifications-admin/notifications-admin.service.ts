@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
   Injectable,
@@ -409,9 +410,16 @@ export class NotificationsAdminService {
     );
   }
 
+  // One short-lived, single-use confirmation per operator. A restart invalidates previews.
+  private readonly pendingBroadcasts = new Map<
+    string,
+    { token: string; digest: string; until: number }
+  >();
+
   async sendBroadcast(
     dto: SendBroadcastDto,
     createdBy: string | number | null,
+    operation: 'preview' | 'send' | 'self' = 'send',
   ) {
     const title = dto.title.trim();
     const message = dto.message.trim();
@@ -425,7 +433,15 @@ export class NotificationsAdminService {
       : null;
     const resolvedHref = hrefFromDto || defaultHref;
 
-    const audience = dto.audience || 'all';
+    const audience = dto.audience;
+    if (
+      !createdBy ||
+      !['all', 'airing_reminder', 'in_list'].includes(audience) ||
+      typeof dto.sendTelegram !== 'boolean' ||
+      (audience === 'all' && dto.animeId)
+    ) {
+      throw new BadRequestException('مخاطب و مسیر ارسال را مشخص کنید.');
+    }
     let recipientIds: string[];
 
     if (audience === 'airing_reminder') {
@@ -458,9 +474,65 @@ export class NotificationsAdminService {
       recipientIds = rows.map((r) => r.telegramUserId);
     }
 
-    if (recipientIds.length === 0) {
-      return { ok: true, inbox_created: 0, telegram_sent: 0 };
+    recipientIds = [...new Set(recipientIds)].sort();
+    if (!recipientIds.length)
+      throw new BadRequestException('این گروه گیرنده‌ای ندارد.');
+    const actor = String(createdBy);
+    const digest = createHash('sha256')
+      .update(
+        JSON.stringify([
+          title,
+          message,
+          resolvedHref,
+          audience,
+          dto.animeId,
+          dto.sendTelegram,
+          recipientIds,
+        ]),
+      )
+      .digest('hex');
+    const now = Date.now();
+    for (const [id, item] of this.pendingBroadcasts) {
+      if (item.until <= now) this.pendingBroadcasts.delete(id);
     }
+    if (operation === 'preview') {
+      const token = randomUUID();
+      this.pendingBroadcasts.set(actor, { token, digest, until: now + 300000 });
+      return {
+        confirmation: token,
+        inbox: recipientIds.length,
+        href: resolvedHref,
+        telegram: dto.sendTelegram
+          ? recipientIds.filter(
+              (id) => Number.isFinite(Number(id)) && Number(id) > 0,
+            ).length
+          : 0,
+      };
+    }
+    const pending = this.pendingBroadcasts.get(actor);
+    if (
+      !pending ||
+      pending.token !== dto.confirmation ||
+      pending.digest !== digest
+    ) {
+      throw new BadRequestException(
+        'پیش‌نمایش منقضی شده یا مخاطبان تغییر کرده‌اند. دوباره بررسی کنید.',
+      );
+    }
+    if (operation === 'self') {
+      if (!/^[1-9]\d*$/.test(actor) || !Number.isSafeInteger(Number(actor))) {
+        throw new BadRequestException('حساب تلگرام مدیر معتبر نیست.');
+      }
+      const result = await this.telegramBot.sendEpisodeNotifications({
+        chatIds: [Number(actor)],
+        text: `[آزمایشی]\n${title}\n${message}`,
+        webAppUrl: null,
+      });
+      if (result.sent !== 1)
+        throw new BadRequestException('ارسال آزمایشی به حساب شما انجام نشد.');
+      return { ok: true };
+    }
+    this.pendingBroadcasts.delete(actor);
 
     const createdById =
       createdBy == null || createdBy === ''

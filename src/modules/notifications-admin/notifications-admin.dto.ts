@@ -1,5 +1,6 @@
 import { Transform } from 'class-transformer';
 import {
+  IsIn,
   IsBoolean,
   IsInt,
   IsNumber,
@@ -35,19 +36,20 @@ export class SendBroadcastDto {
   href?: string;
 
   /** 'all' | 'airing_reminder' | 'in_list' — who receives the notification */
+  @IsIn(['all','airing_reminder','in_list'])
+  audience!: string;
+
   @IsOptional()
-  @IsString()
-  audience?: string;
+  @IsUUID()
+  confirmation?: string;
 
   /** Required when audience = 'airing_reminder' */
   @IsOptional()
   @IsUUID()
   animeId?: string;
 
-  @IsOptional()
-  @Transform(({ value }) => value !== 'false' && value !== false)
   @IsBoolean()
-  sendTelegram?: boolean;
+  sendTelegram!: boolean;
 }
 
 export class NotifyEpisodeReleaseDto {

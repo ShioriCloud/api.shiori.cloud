@@ -1,3 +1,5 @@
+import { AutomationService } from './automation.service';
+import { AutomationAdminController } from './automation-admin.controller';
 import { DataSource, EntitySchema } from 'typeorm';
 import {
   Anime,
@@ -24,6 +26,24 @@ const service = (db?: DataSource) =>
     { get: (k: keyof typeof settings) => settings[k] } as any,
     notify as any,
   );
+it('returns effective dashboard permissions and denies legacy approval for non-reviewers', async () => {
+  const api = { getJob: async () => ({ job: {} }), requestPublish: jest.fn() };
+  const controller = new AutomationAdminController(
+    api as any,
+    {} as any,
+    service(),
+  );
+  for (const [role, id, allowed] of [
+    ['admin', '123', true],
+    ['admin', '124', false],
+    ['editor', '123', false],
+  ]) {
+    const req = { portalRole: role, portalTelegramUserId: id } as any;
+    expect((await controller.getJob('job', req)).can_review).toBe(allowed);
+    if (!allowed) expect(() => controller.requestPublish('job', req)).toThrow();
+  }
+  expect(api.requestPublish).not.toHaveBeenCalled();
+});
 it('separates admin, bot and worker privileges', () => {
   const s = service();
   expect(() => s.checkBot(settings.SHIORI_REVIEW_SECRET, '124')).toThrow();
@@ -135,6 +155,58 @@ it('blocks general admins before accessing a job and allows explicit additions o
     });
     afterAll(async () => {
       if (db.isInitialized) await db.destroy();
+    });
+    it('locks selected retry jobs, skips stale or cross-mode entries, and never retries twice', async () => {
+      const empty = {} as never;
+      const svc = new AutomationService(
+        empty,
+        empty,
+        empty,
+        db.getRepository(AutomationJob),
+        empty,
+        empty,
+        empty,
+        empty,
+      );
+      const create = async (key: string) => {
+        const job = await db.manager.save(AutomationJob, {
+          animeId: aid,
+          episodeNumber: 44,
+          idempotencyKey: key,
+          state: 'NEEDS_REVIEW',
+          progress: {},
+          archiveFileKey: 'file',
+          downloadLink: 'test',
+        });
+        return { id: job.id, updated_at: job.updatedAt.toISOString() };
+      };
+      const test = await create('test:44'),
+        real = await create('real:44');
+      await expect(svc.bulkRetryJobs({})).rejects.toThrow();
+      await expect(
+        svc.bulkRetryJobs({ test_mode: true, jobs: [test, test] }),
+      ).rejects.toThrow();
+      const mixed = await svc.bulkRetryJobs({
+        test_mode: true,
+        jobs: [real, { ...test, updated_at: new Date(0).toISOString() }],
+      });
+      expect(mixed.succeeded).toBe(0);
+      const run = () => svc.bulkRetryJobs({ test_mode: true, jobs: [test] });
+      const result = await Promise.all([run(), run()]);
+      expect(result.map((r) => r.succeeded).sort()).toEqual([0, 1]);
+      expect(
+        (await db.manager.findOneByOrFail(AutomationJob, { id: real.id }))
+          .state,
+      ).toBe('NEEDS_REVIEW');
+      expect(
+        (await db.manager.findOneByOrFail(AutomationJob, { id: test.id }))
+          .state,
+      ).toBe('ELIGIBLE');
+      expect(
+        await db.manager.countBy(AutomationJobEvent, { jobId: test.id }),
+      ).toBe(1);
+      await db.manager.delete(AutomationJobEvent, { jobId: test.id });
+      await db.manager.delete(AutomationJob, [test.id, real.id]);
     });
     it('records manual Juukishi E25 twice without promoting test files or notifying', async () => {
       await db.manager.insert(AutomationJob, {

@@ -130,3 +130,20 @@
 
 ## 2026-12-18 | 3671288
 API requires SHIORI_REVIEWER_IDS for bot review, dashboard decisions and legacy publish. Build and 54 tests passed. Deploy API and bot together with the same single owner ID. Verify inbox success and other admin denial before linking the worker secret. Stay in test mode until ready for a fresh Production episode. Add second reviewer only after successful Production test. Never replay manually published Juukishi 25.
+
+2026-12-18 | SSH confirmed healthy API e55a14a and running bot cad6218. Release of bot 34e9b8b stopped before switching because the candidate used the old environment. Uploaded owner installer v2 with staged reviewer configuration. Syntax, local sample environment and remote checksum passed. Next run as root, verify owner inbox and second admin denial before worker linking. Production pending.
+
+2026-12-18 | SSH verified API e55a14a healthy, bot 34e9b8b running in test mode, owner inbox allowed, other admin denied. No recurring 403 in refreshed bot log. Windows SSH OK, previous status fb89d2c. Next verify worker key under Windows runtime account before controlled Production test. Second reviewer deferred until success.
+
+2026-12-18 | API e55a14a, bot 34e9b8b, worker fb89d2c. Operator confirmed worker key probe and persistence. SSH confirmed health and access report, no independent receipt trace. Trial scripts syntax checked only. Next verify empty live queue, channels and Windows account, briefly switch intake, restore test intake before running live worker. Live queue is shared. No Production change performed.
+
+2026-12-18 | Worker fb89d2c reauthenticated to API e55a14a without claiming work. Trial preflight failed a combined check. Local v2 launcher reports individual mismatches and treats legacy uploadOut createDraft separately from jobRunner. Syntax and mock checks passed. Next rerun Check and verify live queue before starting. Production remains unverified.
+
+2026-12-18 | Operator confirmed Windows fb89d2c v2 Check passed with legacy createDraft false. SSH verified API e55a14a health, bot 34e9b8b running and trial script checksum. No queue access via SSH. Next root start checks queue before LIVE, then restore test intake after one new submission and verify only that job before worker Run. No live change yet.
+
+2026-12-18 | Dashboard 352a47a, API e55a14a. Read-only UX audit started. Checked routes, broadcast defaults, bulk retry and review controls. Browser redirected to login. Next inspect authenticated pages and report priorities. No source, logo or live data changes. Production restore still unconfirmed.
+
+2026-12-18 | Audit completed on dashboard 352a47a, API e55a14a. Reviewed authenticated routes, reports tab, selected 390px views and source. No mutations or build. 35 review cards outside repo. First discuss broadcast defaults, bulk retry scope across modes and effective reviewer permissions. Inbox 50 visible of 162, empty message transient. Second role, real sends and errors untested. Production intake restore unconfirmed. Existing local changes preserved.
+
+## 2026-12-18 | API e55a14a · dashboard 352a47a
+Local P0 changes. Broadcast requires explicit audience and Telegram choice, preview token bound to actor, content and recipients (single process, five minutes), optional self-only Telegram test. Selected retries use jobs/retry-selected, explicit mode, row locks and revision checks. Job detail supplies effective reviewer capability. Shared RTL confirmation dialog introduced. Deploy API first, then dashboard. No schema changes. Both builds passed, 61 focused Jest tests passed with temporary PostgreSQL, three isolated dashboard flows passed in temporary jsdom harness with mocked API (broadcast, selected retry, reviewer roles). Existing logo hash unchanged. No real messages, deployment or second administrator changes. Next inspect live role behavior after deployment, confirm intake restored to test, continue shared design standards. Keep Production episode test and second reviewer pending.

@@ -872,17 +872,21 @@ export class AutomationService {
 
   // ── Subtitle intake (bot) ───────────────────────────────────────
 
+  private scoped(manager: import('typeorm').EntityManager) {
+    return new AutomationService(
+        manager.getRepository(Anime), manager.getRepository(AnimeAutomationConfig),
+        manager.getRepository(AnimeSourceProfile), manager.getRepository(AutomationJob),
+        manager.getRepository(AutomationJobEvent), manager.getRepository(SubtitleSubmission),
+        this.channelDrafts, this.config,
+      );
+  }
+
   // ASS and ZIP can arrive as concurrent updates from separate bot instances.
   // Keep the lookup and all writes on one transaction-scoped connection.
   async serializeIntake<T>(run: (service: AutomationService) => Promise<T>): Promise<T> {
     return this.subRepo.manager.transaction(async manager => {
       await manager.query("SELECT pg_advisory_xact_lock(hashtext('shiori.subtitle.intake'))");
-      return run(new AutomationService(
-        manager.getRepository(Anime), manager.getRepository(AnimeAutomationConfig),
-        manager.getRepository(AnimeSourceProfile), manager.getRepository(AutomationJob),
-        manager.getRepository(AutomationJobEvent), manager.getRepository(SubtitleSubmission),
-        this.channelDrafts, this.config,
-      ));
+      return run(this.scoped(manager));
     });
   }
 
@@ -1354,43 +1358,33 @@ export class AutomationService {
     });
   }
 
-  async bulkRetryJobs(opts: {
-    state?: string;
-    error_code?: string;
-    errorCode?: string;
-    limit?: number;
-  }) {
-    const state = String(opts.state ?? 'NEEDS_REVIEW').trim();
-    const errorCode = String(opts.error_code ?? opts.errorCode ?? '').trim();
-    const limit = Math.min(Math.max(Number(opts.limit) || 20, 1), 50);
-    const qb = this.jobRepo
-      .createQueryBuilder('j')
-      .where('j.state = :state', { state })
-      .orderBy('j.updatedAt', 'ASC')
-      .take(limit);
-    if (errorCode) {
-      qb.andWhere('j.error_code = :ec', { ec: errorCode });
+  async bulkRetryJobs(opts: { test_mode?: boolean; jobs?: { id: string; updated_at: string }[] }) {
+    const jobs = opts?.jobs;
+    if (typeof opts?.test_mode !== 'boolean' || !Array.isArray(jobs) || !jobs.length || jobs.length > 20 ||
+        jobs.some(j => typeof j?.id !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(j.id) ||
+          typeof j.updated_at !== 'string' || !Number.isFinite(Date.parse(j.updated_at))) ||
+        new Set(jobs.map(j => j.id.toLowerCase())).size !== jobs.length) {
+      throw new BadRequestException('محیط و یک تا بیست جاب مشخص را انتخاب کنید.');
     }
-    const rows = await qb.getMany();
-    const results: Array<{ id: string; ok: boolean; error?: string }> = [];
-    for (const job of rows) {
+    const results: Array<{id:string;ok:boolean;error?:string}> = [];
+    for (const { id, updated_at } of jobs) {
       try {
-        await this.retryJob(job.id);
-        results.push({ id: job.id, ok: true });
-      } catch (err) {
-        results.push({
-          id: job.id,
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
+        const outcome = await this.jobRepo.manager.transaction(async manager => {
+          const row = await manager.findOne(AutomationJob, {where:{id},lock:{mode:'pessimistic_write'}});
+          if (!row || isTest(row) !== opts.test_mode || row.state !== 'NEEDS_REVIEW' ||
+              row.updatedAt.toISOString() !== updated_at || row.progress?.publication) {
+            throw new BadRequestException('وضعیت یا محیط تغییر کرده است. دوباره بررسی کنید.');
+          }
+          return this.scoped(manager).retryJob(id);
         });
+        results.push(outcome.state === 'NEEDS_REVIEW'
+          ? {id,ok:false,error:'هنوز به بررسی نیاز دارد. جزئیات جاب را ببینید.'}
+          : {id,ok:true});
+      } catch (error) {
+        results.push({id,ok:false,error:error instanceof BadRequestException ? error.message : 'تلاش ناموفق بود. جزئیات جاب را بررسی کنید.'});
       }
     }
-    return {
-      ok: true as const,
-      attempted: results.length,
-      succeeded: results.filter((r) => r.ok).length,
-      results,
-    };
+    return {ok:true,attempted:results.length,succeeded:results.filter(r=>r.ok).length,results};
   }
 
   /** Escalate jobs stuck mid-pipeline with no updates. */

@@ -203,29 +203,22 @@ export class AutomationAdminController {
     });
   }
 
-  @Post('jobs/bulk-retry')
+  // A distinct endpoint prevents an older API from silently retrying its default batch.
+  @Post('jobs/retry-selected')
   @UseGuards(PortalAuthGuard)
   @ApiHeader({ name: 'x-portal-token', required: true })
-  @ApiOperation({ summary: 'Retry many jobs in a state (optional error_code)' })
-  bulkRetry(@Body() body: Record<string, unknown>) {
-    return this.automation.bulkRetryJobs({
-      state: body?.state != null ? String(body.state) : undefined,
-      error_code:
-        body?.error_code != null
-          ? String(body.error_code)
-          : body?.errorCode != null
-            ? String(body.errorCode)
-            : undefined,
-      limit: body?.limit != null ? Number(body.limit) : undefined,
-    });
+  @ApiOperation({summary:'Retry selected review jobs in one explicit mode'})
+  bulkRetry(@Body() body: Parameters<AutomationService['bulkRetryJobs']>[0]) {
+    return this.automation.bulkRetryJobs(body);
   }
 
   @Get('jobs/:id')
   @UseGuards(PortalAuthGuard)
   @ApiHeader({ name: 'x-portal-token', required: true })
   @ApiOperation({ summary: 'Job detail + events' })
-  getJob(@Param('id') id: string) {
-    return this.automation.getJob(id);
+  async getJob(@Param('id') id: string, @Req() req: PortalAuthedRequest) {
+    const can_review = req.portalRole === 'admin' && this.reviews.isReviewer(req.portalTelegramUserId);
+    return { ...await this.automation.getJob(id), can_review };
   }
 
   @Post('jobs/manual')

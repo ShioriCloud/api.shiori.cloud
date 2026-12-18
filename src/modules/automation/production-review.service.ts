@@ -67,9 +67,13 @@ export class ProductionReviewService {
     )
       throw new ForbiddenException();
   }
-  requireReviewer(actor: string) {
+  isReviewer(actor: string) {
     const allowed = this.setting('SHIORI_REVIEWER_IDS').split(/[,;\s]+/);
-    if (!/^[1-9]\d*$/.test(actor) || !allowed.includes(actor)) {
+    return /^[1-9]\d*$/.test(actor) && allowed.includes(actor);
+  }
+
+  requireReviewer(actor: string) {
+    if (!this.isReviewer(actor)) {
       throw new ForbiddenException('Publication reviewer permission required');
     }
   }
