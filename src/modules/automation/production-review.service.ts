@@ -67,18 +67,18 @@ export class ProductionReviewService {
     )
       throw new ForbiddenException();
   }
-  checkBot(secret: string, actor?: string) {
+  requireReviewer(actor: string) {
+    const allowed = this.setting('SHIORI_REVIEWER_IDS').split(/[,;\s]+/);
+    if (!/^[1-9]\d*$/.test(actor) || !allowed.includes(actor)) {
+      throw new ForbiddenException('Publication reviewer permission required');
+    }
+  }
+
+  checkBot(secret: string, actor: string) {
     const expected = this.setting('SHIORI_REVIEW_SECRET');
     if (expected.length < 32 || expected !== secret)
       throw new ForbiddenException();
-    if (
-      actor !== undefined &&
-      (!/^\d+$/.test(actor) ||
-        !this.setting('telegram.adminUserId')
-          .split(/[,;\s]+/)
-          .includes(actor))
-    )
-      throw new ForbiddenException();
+    this.requireReviewer(actor);
   }
   private async locked<T>(
     id: string,
@@ -341,6 +341,7 @@ export class ProductionReviewService {
     action: ReviewAction,
     actor: string,
   ) {
+    this.requireReviewer(actor);
     if (!['approve', 'reject', 'manual'].includes(action) || !actor)
       throw new BadRequestException();
     return this.locked(id, async (m, j, r) => {

@@ -14,7 +14,8 @@ const settings = {
   PREMIUM_PUBLISH_CHANNEL: '-100222',
   SHIORI_REVIEW_SECRET: 'x'.repeat(32),
   SHIORI_WORKER_REVIEW_SECRET: 'y'.repeat(32),
-  'telegram.adminUserId': '123',
+  'telegram.adminUserId': '123,124',
+  SHIORI_REVIEWER_IDS: '123',
 };
 const notify = { notifyEpisodeRelease: jest.fn() };
 const service = (db?: DataSource) =>
@@ -31,6 +32,25 @@ it('separates admin, bot and worker privileges', () => {
   ).toThrow();
   expect(() => s.checkWorker(settings.SHIORI_REVIEW_SECRET)).toThrow();
   s.checkBot(settings.SHIORI_REVIEW_SECRET, '123');
+});
+
+it('blocks general admins before accessing a job and allows explicit additions only', async () => {
+  const s = service();
+  for (const action of ['approve', 'reject', 'manual'] as const) {
+    await expect(
+      s.decide('job', 'review', action, '124'),
+    ).rejects.toMatchObject({ status: 403 });
+  }
+  const original = settings.SHIORI_REVIEWER_IDS;
+  try {
+    settings.SHIORI_REVIEWER_IDS = '';
+    expect(() => s.checkBot(settings.SHIORI_REVIEW_SECRET, '123')).toThrow();
+    settings.SHIORI_REVIEWER_IDS = '123, 124';
+    s.checkBot(settings.SHIORI_REVIEW_SECRET, '124');
+    expect(() => s.requireReviewer('12')).toThrow();
+  } finally {
+    settings.SHIORI_REVIEWER_IDS = original;
+  }
 });
 
 (process.env.SHIORI_REVIEW_PG_TEST === '1' ? describe : describe.skip)(

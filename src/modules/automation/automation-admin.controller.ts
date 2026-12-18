@@ -8,12 +8,15 @@ import {
   Post,
   Put,
   Query,
+  Req,
+  ForbiddenException,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { PortalAuthGuard } from '../portal-auth/portal-auth.guard';
+import { ProductionReviewService } from './production-review.service';
+import { PortalAuthGuard, PortalAuthedRequest } from '../portal-auth/portal-auth.guard';
 import { AutomationService } from './automation.service';
 import type { AutomationJobState } from '../../entities/automation-job.entity';
 
@@ -23,6 +26,7 @@ export class AutomationAdminController {
   constructor(
     private readonly automation: AutomationService,
     private readonly config: ConfigService,
+    private readonly reviews: ProductionReviewService,
   ) {}
 
   // ── Cron (x-cron-secret, no portal token) ───────────────────────
@@ -260,7 +264,9 @@ export class AutomationAdminController {
   @ApiOperation({
     summary: 'Queue channel publish for tel-bot (AWAITING_APPROVAL jobs)',
   })
-  requestPublish(@Param('id') id: string) {
+  requestPublish(@Param('id') id: string, @Req() req: PortalAuthedRequest) {
+    if (req.portalRole !== 'admin') throw new ForbiddenException();
+    this.reviews.requireReviewer(req.portalTelegramUserId);
     return this.automation.requestPublish(id);
   }
 
