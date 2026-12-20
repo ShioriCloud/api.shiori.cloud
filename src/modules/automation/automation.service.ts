@@ -1158,10 +1158,11 @@ export class AutomationService {
     return { ok: true as const, submission: this.toSubmissionDto(submission) };
   }
 
-  // Pair the two formats regardless of upload time. A new file in the same
-  // format can be a correction, so require the Telegram file ID for that case.
+  // Telegram file_id can rotate. Keep a single pending test per filename,
+  // including old submissions without file_unique_id. Preserve real revisions.
   private async findPairedJob(sub: SubtitleSubmission) {
     if (!/\.(ass|zip)$/i.test(sub.originalFileName)) return null;
+    const unique = sub.extractedMeta?.file_unique_id;
     const other = sub.originalFileName.replace(/\.(ass|zip)$/i, (_, ext) =>
       ext.toLowerCase() === 'ass' ? '.zip' : '.ass');
     return this.jobRepo.createQueryBuilder('j')
@@ -1172,11 +1173,16 @@ export class AutomationService {
       .andWhere("j.state NOT IN ('CANCELLED', 'FAILED')")
       .andWhere(
         `(s.id = :id OR LOWER(s.original_file_name) = LOWER(:other)
-          OR (s.telegram_file_id = :fileId AND LOWER(s.original_file_name) = LOWER(:sameName)))`,
+          OR (LOWER(s.original_file_name) = LOWER(:sameName) AND (
+            s.telegram_file_id = :fileId
+            OR s.extracted_meta->>'file_unique_id' = :uniqueId
+            OR (:test AND j.state = 'ELIGIBLE')
+          )))`,
         {
           id: sub.id,
           other,
           fileId: sub.telegramFileId || null,
+          uniqueId: typeof unique === 'string' ? unique.trim() || null : null,
           sameName: sub.originalFileName,
         },
       )

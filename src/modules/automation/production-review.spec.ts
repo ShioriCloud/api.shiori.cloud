@@ -6,6 +6,7 @@ import {
   AnimeEpisode,
   AutomationJob,
   AutomationJobEvent,
+  SubtitleSubmission,
 } from '../../entities';
 import { ProductionReviewService } from './production-review.service';
 
@@ -118,8 +119,19 @@ it('blocks general admins before accessing a job and allows explicit additions o
           meta: { type: 'jsonb' },
         }),
         schema(
+          SubtitleSubmission,
+          {
+            originalFileName: { name: 'original_file_name', type: 'text' },
+            telegramChatId: { name: 'telegram_chat_id', type: 'text' },
+            telegramFileId: { name: 'telegram_file_id', type: 'text' },
+            extractedMeta: { name: 'extracted_meta', type: 'jsonb' },
+          },
+        ),
+        schema(
           AutomationJob,
           {
+            subtitleSubmissionId: { name: 'subtitle_submission_id', type: 'uuid', nullable: true },
+            createdAt: { name: 'created_at', type: 'timestamptz', createDate: true },
             animeId,
             episodeNumber,
             idempotencyKey: { name: 'idempotency_key', type: 'text' },
@@ -155,6 +167,42 @@ it('blocks general admins before accessing a job and allows explicit additions o
     });
     afterAll(async () => {
       if (db.isInitialized) await db.destroy();
+    });
+    it('pairs repeated Ranma batches with rotated IDs and respects mode, chat and corrections', async () => {
+      const svc = Object.assign(Object.create(AutomationService.prototype), {
+        jobRepo: db.getRepository(AutomationJob),
+      });
+      for (const ep of [10, 11, 12]) {
+        const name = 'Ranma ½ (2024) S3 - ' + ep + ' [Shiori].';
+        const sub = await db.manager.save(SubtitleSubmission, {
+          originalFileName: name + (ep === 11 ? 'ass' : 'zip'),
+          telegramChatId: 'test-chat', telegramFileId: 'first', extractedMeta: {},
+        });
+        const job = await db.manager.save(AutomationJob, {
+          animeId: aid, episodeNumber: ep, subtitleSubmissionId: sub.id,
+          archiveFileKey: '', downloadLink: '',
+          state: 'ELIGIBLE', progress: {}, idempotencyKey: 'test:' + sub.id,
+        });
+        const repeat = { ...sub, id: jobId, animeId: aid, episodeNumber: ep,
+          telegramFileId: 'rotated', extractedMeta: { test_mode: true, file_unique_id: 'stable' } };
+        const find = (overrides = {}) => svc.findPairedJob({ ...repeat, ...overrides });
+        expect((await find())?.id).toBe(job.id);
+        expect((await find({ originalFileName: name + (ep === 11 ? 'ZIP' : 'ASS') }))?.id).toBe(job.id);
+        expect(await find({ telegramChatId: 'other' })).toBeNull();
+        expect(await find({ extractedMeta: { test_mode: false } })).toBeNull();
+        await db.manager.update(SubtitleSubmission, sub.id, { extractedMeta: { file_unique_id: 'stable' } });
+        await db.manager.update(AutomationJob, job.id, { state: 'TEST_COMPLETED' });
+        expect((await find())?.id).toBe(job.id);
+        expect(await find({ extractedMeta: { test_mode: true, file_unique_id: 'correction' } })).toBeNull();
+        await db.manager.update(AutomationJob, job.id, { state: 'CANCELLED' });
+        expect(await find()).toBeNull();
+        await db.manager.update(AutomationJob, job.id, {
+          idempotencyKey: 'prod:' + sub.id, state: 'ELIGIBLE',
+        });
+        expect(await find()).toBeNull();
+        expect(await find({ extractedMeta: { file_unique_id: 'correction' } })).toBeNull();
+        expect((await find({ extractedMeta: { file_unique_id: 'stable' } }))?.id).toBe(job.id);
+      }
     });
     it('locks selected retry jobs, skips stale or cross-mode entries, and never retries twice', async () => {
       const empty = {} as never;
