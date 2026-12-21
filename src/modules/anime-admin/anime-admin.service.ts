@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -39,6 +40,7 @@ import {
   AnimeTranslator,
   AnimeTranslatorLink,
   BotFile,
+  TelegramUser,
   UserAnimeListEntry,
   UserCustomListItem,
   UserNotification,
@@ -291,7 +293,13 @@ export class AnimeAdminService {
     const now = new Date();
     anime.updatedAt = now;
     anime.lastEditedAt = now;
-    if (editorId) anime.lastEditedById = editorId;
+    if (editorId) {
+      anime.lastEditedById = editorId;
+      // TypeORM also reads the loaded relation when saving the join column.
+      anime.lastEditedBy = Object.assign(new TelegramUser(), {
+        telegramUserId: editorId,
+      });
+    }
   }
 
   /** Bump admin-list sort key for partial episode/subtitle saves (same fields as markAdminEdited). */
@@ -521,14 +529,17 @@ export class AnimeAdminService {
   }
 
   private normalizeSlugList(slugs: string[]): string[] {
-    return [...new Set(slugs.map((s) => String(s ?? '').trim()).filter(Boolean))].sort();
+    return [
+      ...new Set(slugs.map((s) => String(s ?? '').trim()).filter(Boolean)),
+    ].sort();
   }
 
   private slugListsEqual(a: string[], b: string[]): boolean {
     const left = this.normalizeSlugList(a);
     const right = this.normalizeSlugList(b);
     return (
-      left.length === right.length && left.every((value, index) => value === right[index])
+      left.length === right.length &&
+      left.every((value, index) => value === right[index])
     );
   }
 
@@ -1001,7 +1012,7 @@ export class AnimeAdminService {
     };
   }
 
-  async createAnime(body: Payload, editorId?: string) {
+  async createAnime(body: Payload, editorId?: string, creationId?: string) {
     const title = this.pick<string>(body, 'title', 'title');
     if (!title?.trim()) throw new BadRequestException('title is required');
     const anime = this.applyAnimeFields(
@@ -1010,7 +1021,11 @@ export class AnimeAdminService {
     );
     await this.assertAnimeSlugAvailable(anime.slug);
     this.markAdminEdited(anime, editorId);
-    const saved = await this.animeRepo.save(anime);
+    if (creationId) {
+      anime.id = creationId;
+      await this.animeRepo.insert(anime);
+    }
+    const saved = creationId ? anime : await this.animeRepo.save(anime);
     const genreSlugs = this.pick<string[]>(body, 'genre_slugs', 'genreSlugs');
     if (genreSlugs) await this.replaceGenreSlugs(saved.id, genreSlugs);
     const studioSlugs = this.pick<string[]>(
@@ -1044,6 +1059,127 @@ export class AnimeAdminService {
     const id = this.pick<string>(body, 'id', 'id');
     if (id) return this.updateAnime(String(id), body, editorId);
     return this.createAnime(body, editorId);
+  }
+
+  async saveAnimeEdit(body: Payload, editorId?: string) {
+    const asRecord = (value: unknown): Payload => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new BadRequestException('invalid anime edit payload');
+      }
+      return value as Payload;
+    };
+    const changes = asRecord(body.changes);
+    const expected = body.id ? asRecord(body.expected) : {};
+    const seriesChanges =
+      body.series === undefined ? undefined : asRecord(body.series);
+    const { id: _ignored, ...fields } = changes;
+    const creationId = body.creation_id;
+    if (
+      creationId !== undefined &&
+      (body.id ||
+        typeof creationId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+          creationId,
+        ))
+    ) {
+      throw new BadRequestException('invalid creation id');
+    }
+    const canonicalSlugs = (slugs: unknown) =>
+      Array.isArray(slugs) ? [...slugs].sort() : slugs;
+    const seriesState = (
+      series: Awaited<ReturnType<AnimeAdminService['getSeriesDraft']>>,
+    ) => ({
+      series_id: series.series_id,
+      title: series.title,
+      members: series.members.map(({ anime_id, sort_order, label_fa }) => [
+        anime_id,
+        sort_order,
+        label_fa,
+      ]),
+    });
+
+    try {
+      return await this.dataSource.transaction(
+        'SERIALIZABLE',
+        async (manager) => {
+          const tx: AnimeAdminService = Object.assign(Object.create(this), {
+            animeRepo: manager.getRepository(Anime),
+            genreRepo: manager.getRepository(AnimeGenre),
+            genreLinkRepo: manager.getRepository(AnimeGenreLink),
+            studioRepo: manager.getRepository(AnimeStudio),
+            studioLinkRepo: manager.getRepository(AnimeStudioLink),
+            seriesRepo: manager.getRepository(AnimeSeries),
+            seriesMemberRepo: manager.getRepository(AnimeSeriesMember),
+          });
+
+          if (body.id) {
+            const current = await tx.getAnimeEditBundle(
+              String(body.id),
+              'core',
+            );
+            const savedFields: Payload = {
+              ...asRecord(current.anime),
+              genre_slugs: canonicalSlugs(current.genre_slugs),
+              studio_slugs: canonicalSlugs(current.studio_slugs),
+              series: seriesState(
+                current.series as Awaited<
+                  ReturnType<AnimeAdminService['getSeriesDraft']>
+                >,
+              ),
+            };
+            const changedKeys = Object.keys(fields);
+            if (seriesChanges) changedKeys.push('series');
+            for (const key of changedKeys) {
+              if (
+                !Object.prototype.hasOwnProperty.call(expected, key) ||
+                !Object.prototype.hasOwnProperty.call(savedFields, key)
+              ) {
+                throw new BadRequestException('invalid anime edit field');
+              }
+              if (
+                JSON.stringify(savedFields[key] ?? null) !==
+                JSON.stringify(expected[key] ?? null)
+              ) {
+                throw new ConflictException(
+                  `مقدار «${key}» پس از باز شدن فرم تغییر کرده است. تغییرات فرم حفظ شد. مقدار فعلی: ${JSON.stringify(savedFields[key] ?? null)}`,
+                );
+              }
+            }
+          }
+
+          if (
+            typeof creationId === 'string' &&
+            (await tx.animeRepo.existsBy({ id: creationId }))
+          ) {
+            throw new ConflictException(
+              `این ثبت قبلاً انجام شده است. رکورد را با شناسهٔ ${creationId} در داشبورد باز کنید.`,
+            );
+          }
+          const anime = body.id
+            ? await tx.updateAnime(String(body.id), fields, editorId)
+            : await tx.createAnime(
+                fields,
+                editorId,
+                typeof creationId === 'string' ? creationId : undefined,
+              );
+          if (seriesChanges) await tx.saveSeries(anime.id, seriesChanges);
+          return tx.getAnimeEditBundle(anime.id, 'core');
+        },
+      );
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (code === '40001' || code === '40P01') {
+        throw new ConflictException(
+          'ذخیره با یک ویرایش هم‌زمان روبه‌رو شد. دوباره تلاش کنید.',
+        );
+      }
+      if (code === '23505') {
+        throw new ConflictException(
+          'رکورد یا یکی از شناسه‌ها قبلاً ثبت شده است.',
+        );
+      }
+      throw error;
+    }
   }
 
   async deleteAnime(idOrSlug: string) {
@@ -1128,7 +1264,7 @@ export class AnimeAdminService {
       const fileKey = parseTelegramFileDownloadKey(e.downloadLink ?? '');
       const fileDisplay =
         String(e.title ?? '').trim() ||
-        (fileKey ? nameByKey.get(fileKey) ?? null : null);
+        (fileKey ? (nameByKey.get(fileKey) ?? null) : null);
       return {
         id: e.id,
         anime_id: animeId,
@@ -1221,7 +1357,9 @@ export class AnimeAdminService {
       where: { id: animeId },
       select: { id: true, videoFileType: true },
     });
-    const defaultVideoType = normalizeEpisodeVideoFileType(anime?.videoFileType);
+    const defaultVideoType = normalizeEpisodeVideoFileType(
+      anime?.videoFileType,
+    );
 
     const created: Payload[] = [];
     let skipped = 0;
@@ -2086,7 +2224,7 @@ export class AnimeAdminService {
     }
     const members = await this.seriesMemberRepo.find({
       where: { seriesId: member.seriesId },
-      order: { sortOrder: 'ASC' },
+      order: { sortOrder: 'ASC', animeId: 'ASC' },
       relations: { anime: true },
     });
     return {

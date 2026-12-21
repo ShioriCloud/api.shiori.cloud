@@ -37,13 +37,19 @@ export class AnimeAdminController {
 
   @Put('anime/:animeId/channel-template')
   @UseGuards(PortalFullAdminGuard)
-  putChannelTemplate(@Param('animeId') id: string, @Body() body: Record<string, unknown>) {
+  putChannelTemplate(
+    @Param('animeId') id: string,
+    @Body() body: Record<string, unknown>,
+  ) {
     return this.drafts.setPublicationTemplate(id, body);
   }
 
   @Post('anime/:animeId/channel-template/preview')
   @UseGuards(PortalFullAdminGuard)
-  previewChannelTemplate(@Param('animeId') id: string, @Body() body: { episode_number?: number }) {
+  previewChannelTemplate(
+    @Param('animeId') id: string,
+    @Body() body: { episode_number?: number },
+  ) {
     return this.drafts.previewPublication(id, body?.episode_number);
   }
 
@@ -206,6 +212,14 @@ export class AnimeAdminController {
     @Req() req: PortalAuthedRequest,
   ) {
     return this.animeAdminService.upsertAnime(body, req.portalTelegramUserId);
+  }
+
+  @Post('anime/save-edit')
+  saveAnimeEdit(
+    @Body() body: Record<string, unknown>,
+    @Req() req: PortalAuthedRequest,
+  ) {
+    return this.animeAdminService.saveAnimeEdit(body, req.portalTelegramUserId);
   }
 
   @Get('anime/:animeId/edit-bundle')
