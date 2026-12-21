@@ -113,8 +113,9 @@ it('blocks general admins before accessing a job and allows explicit additions o
         }),
         schema(AutomationJobEvent, {
           jobId: { type: 'uuid' },
-          fromState: { type: 'text' },
-          toState: { type: 'text' },
+          fromState: { type: 'text', name: 'from_state', nullable: true },
+          toState: { type: 'text', name: 'to_state', nullable: true },
+          createdAt: { type: 'timestamptz', name: 'created_at', createDate: true },
           message: { type: 'text' },
           meta: { type: 'jsonb' },
         }),
@@ -408,5 +409,28 @@ it('blocks general admins before accessing a job and allows explicit additions o
         expect(notify.notifyEpisodeRelease).toHaveBeenCalledTimes(1);
       },
     );
+    it('reads the latest 100 progress events and the actual transition from PostgreSQL', async () => {
+      const jobRepo = db.getRepository(AutomationJob);
+      const eventRepo = db.getRepository(AutomationJobEvent);
+      const svc = Object.assign(Object.create(AutomationService.prototype), {
+        jobRepo, eventRepo, profileRepo: { findOne: async () => null },
+      }) as AutomationService;
+      const job = await jobRepo.save({
+        animeId: aid, episodeNumber: 50, archiveFileKey: '', downloadLink: '',
+        state: 'DOWNLOADING', progress: { qb_progress: 0.42 }, idempotencyKey: 'test:history',
+      });
+      const start = Date.parse('2026-12-21T10:00:00Z');
+      await eventRepo.insert(Array.from({length: 110}, (_, i) => ({
+        jobId: job.id, fromState: i ? 'DOWNLOADING' : 'DOWNLOAD_QUEUED',
+        toState: 'DOWNLOADING', message: String(i), meta: {}, createdAt: new Date(start + i * 1000),
+      })));
+      const result = await svc.getJob(job.id);
+      expect(result.events).toHaveLength(100);
+      expect(result.events[0].message).toBe('10');
+      expect(result.events[99].message).toBe('109');
+      expect(result.state_changed_at).toBe(new Date(start).toISOString());
+      expect(result.job.progress).toMatchObject({ qb_progress: 0.42 });
+      expect(await eventRepo.countBy({jobId: job.id})).toBe(110);
+    });
   },
 );

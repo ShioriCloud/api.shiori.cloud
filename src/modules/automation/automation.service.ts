@@ -599,15 +599,22 @@ export class AutomationService {
     if (!job) throw new NotFoundException('Job not found');
     const events = await this.eventRepo.find({
       where: { jobId: id },
-      order: { createdAt: 'ASC' },
+      order: { createdAt: 'DESC', id: 'DESC' },
       take: 100,
     });
+    // Progress updates can generate more than 100 events in the same state.
+    const transition = events.find(e => e.toState != null && e.fromState !== e.toState)
+      ?? (events.length === 100 ? await this.eventRepo.findOne({
+        where: { jobId: id, toState: Raw(alias => `${alias} IS NOT NULL AND ${alias} IS DISTINCT FROM "from_state"`) },
+        order: { createdAt: 'DESC', id: 'DESC' },
+      }) : null);
     const profile = await this.profileRepo.findOne({
       where: { animeId: job.animeId },
     });
     return {
       job: this.toJobDto(job, job.anime),
-      events: events.map((e) => ({
+      state_changed_at: transition?.toState === job.state ? transition.createdAt?.toISOString() ?? null : null,
+      events: events.reverse().map((e) => ({
         id: e.id,
         from_state: e.fromState,
         to_state: e.toState,
