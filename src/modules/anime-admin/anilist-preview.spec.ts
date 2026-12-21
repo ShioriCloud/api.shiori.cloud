@@ -270,6 +270,22 @@ describe('AniList admin preview (read only)', () => {
     expect(body.fields.studio_slugs).toEqual([]);
     expect(body.studios.ambiguous).toEqual(['MAPPA']);
   });
+  it.each([[209872, '63801'], ['209872', 63801], ['209872', '63801']])(
+    'returns the same record for creation and editing with IDs %p and %p',
+    async (anilistId, malId) => {
+      animeRepo.find.mockResolvedValue([{ id: 'a', slug: 'ranma-12-s3', anilistId, malId }]);
+      const { body } = await preview(209872).expect(200);
+      expect(body.existing).toEqual([{ id: 'a', slug: 'ranma-12-s3' }]);
+      expect(body.identity_conflict).toBe(false);
+      expect(body.fields.slug).toBe('ranma-12-s3');
+    },
+  );
+  it('keeps a genuine mismatch on a single record blocked', async () => {
+    animeRepo.find.mockResolvedValue([{ id: 'a', anilistId: '209872', malId: '111' }]);
+    const { body } = await preview(209872).expect(200);
+    expect(body.identity_conflict).toBe(true);
+    expect(body.fields.slug).toBeNull();
+  });
   it('flags conflicting external identities and slug collisions', async () => {
     animeRepo.find.mockResolvedValueOnce([{ slug: 'ranma-1-2-3rd-season' }]);
     expect((await preview(209872)).body.fields.slug).toBe(

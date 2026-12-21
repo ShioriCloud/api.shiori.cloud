@@ -233,15 +233,18 @@ export async function previewAniListAnime(input: unknown, db: Catalog) {
   });
   const studios = await db.studios.find({ select: { slug: true, name: true } });
   const score = await pendingScore;
+  // Database drivers may return an integer ID as a decimal string.
+  const sameId = (value: unknown, expected: number) =>
+    value === expected || value === String(expected);
   const existing = rows.filter(
-    (row) => row.anilistId === id || (mal && row.malId === mal),
+    (row) => sameId(row.anilistId, id) || (mal && sameId(row.malId, mal)),
   );
   const conflict =
     existing.length > 1 ||
     existing.some(
       (row) =>
-        (row.anilistId != null && row.anilistId !== id) ||
-        (mal && row.malId != null && row.malId !== mal),
+        (row.anilistId != null && !sameId(row.anilistId, id)) ||
+        (mal && row.malId != null && !sameId(row.malId, mal)),
     );
   const slug = conflict
     ? null
