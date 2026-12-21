@@ -503,7 +503,7 @@ export class ScoreSyncService {
     this.pushLog(
       job,
       'info',
-      `منبع Jikan: https://${jikanEndpointHost()}/v4 (متغیر JIKAN_BASE_URL)`,
+      `منبع Jikan: ${jikanEndpointHost()} (متغیر JIKAN_BASE_URL)`,
     );
 
     for (let i = 0; i < targets.length; i += 1) {

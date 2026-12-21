@@ -123,6 +123,16 @@ const tryResolveFamily = async (
 const resolveExternalHostAddresses = async (
   hostname: string,
 ): Promise<ResolvedHost[]> => {
+  // Do not wait on public AAAA queries when the system already has usable A records.
+  const system: dns.LookupAddress[] = await dns.promises
+    .lookup(hostname, { all: true })
+    .catch(() => []);
+  const usable = system.filter(
+    (row): row is ResolvedHost =>
+      (row.family === 4 || row.family === 6) &&
+      !isPrivateExternalIp(row.address),
+  );
+  if (usable.length) return usable.sort((a, b) => a.family - b.family);
   const [ipv4, ipv6] = await Promise.all([
     tryResolveFamily(hostname, 4),
     tryResolveFamily(hostname, 6),
@@ -408,13 +418,18 @@ export const externalHttpGetJson = async (
 export const anilistGraphqlRequest = async (
   query: string,
   variables: Record<string, unknown>,
+  options?: { singleAttempt?: boolean; timeoutMs?: number },
 ): Promise<{ ok: boolean; status: number; json: unknown; error?: string }> =>
-  requestJsonWithRetry('https://graphql.anilist.co', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
+  (options?.singleAttempt ? requestJson : requestJsonWithRetry)(
+    'https://graphql.anilist.co',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ query, variables }),
+      timeoutMs: options?.timeoutMs,
+      insecureTls: insecureTlsEnabled(),
     },
-    body: JSON.stringify({ query, variables }),
-    insecureTls: insecureTlsEnabled(),
-  });
+  );

@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
   Param,
   Post,
   Put,
@@ -10,7 +11,7 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBody, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   PortalAuthGuard,
   type PortalAuthedRequest,
@@ -44,6 +45,28 @@ export class AnimeAdminController {
   @UseGuards(PortalFullAdminGuard)
   previewChannelTemplate(@Param('animeId') id: string, @Body() body: { episode_number?: number }) {
     return this.drafts.previewPublication(id, body?.episode_number);
+  }
+
+  @Post('anilist/preview')
+  @HttpCode(200)
+  @ApiOperation({
+    summary:
+      'Preview an AniList anime without creating or editing catalog data',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['input'],
+      properties: {
+        input: {
+          oneOf: [{ type: 'integer', minimum: 1 }, { type: 'string' }],
+          example: 'https://anilist.co/anime/209872/',
+        },
+      },
+    },
+  })
+  previewAniList(@Body() body: { input?: unknown }) {
+    return this.animeAdminService.previewAniList(body?.input);
   }
 
   @Get('mal/search')

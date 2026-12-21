@@ -8,6 +8,7 @@ import {
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository } from 'typeorm';
 import { normalizeSlug } from '../../common/slug.util';
+import { previewAniListAnime } from './anilist-preview';
 import { findAnimeByIdOrSlug } from '../../common/anime-ref.util';
 import { parseTelegramFileDownloadKey } from '../../common/telegram-file-link.util';
 import {
@@ -943,6 +944,14 @@ export class AnimeAdminService {
     return { existed: false, ...refreshed };
   }
 
+  previewAniList(input: unknown) {
+    return previewAniListAnime(input, {
+      anime: this.animeRepo,
+      genres: this.genreRepo,
+      studios: this.studioRepo,
+    });
+  }
+
   async fillFromMal(body: Payload) {
     const malId = normalizeExternalId(
       this.pick<unknown>(body, 'mal_id', 'malId'),
@@ -958,15 +967,21 @@ export class AnimeAdminService {
       throw new NotFoundException('این اثر در MyAnimeList پیدا نشد');
     }
 
-    const [genres, studios] = await Promise.all([
+    const [genres, studios, local] = await Promise.all([
       this.genreRepo.find(),
       this.studioRepo.find(),
+      this.animeRepo.findOne({
+        where: { malId },
+        select: { id: true, slug: true, title: true },
+      }),
     ]);
     const genreSlugs = this.matchLocalGenreSlugs(media.genres, genres);
     const studioMatch = this.matchLocalStudioSlugs(media.studios, studios);
 
     return {
       mal_id: media.mal_id,
+      local_anime: local ?? null,
+      mal_score: media.mal_score,
       anilist_id: media.anilist_id,
       title: media.title,
       title_romaji: media.title_romaji,

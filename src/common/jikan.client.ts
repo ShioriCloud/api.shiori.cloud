@@ -1,24 +1,22 @@
-/**
- * Jikan v4 client (unofficial MyAnimeList API).
- * https://docs.api.jikan.moe/
- */
+/** Jikan Edge by default. JIKAN_BASE_URL still supports private Jikan v4 servers. */
 
 import { externalHttpGetJson } from './external-score.util';
 
-const defaultJikanBase = 'https://api.jikan.moe/v4';
+import { tehranBroadcastDate } from './broadcast-date';
+const defaultJikanBase = 'https://jikan.lucashdo.com/v1';
 
 const jikanBaseUrl = (): string => {
   const raw = String(process.env.JIKAN_BASE_URL ?? '')
     .trim()
     .replace(/\/+$/, '');
-  return raw || defaultJikanBase;
+  return !raw || raw === 'https://api.jikan.moe/v4' ? defaultJikanBase : raw;
 };
 
 export const jikanEndpointHost = (): string => {
   try {
     return new URL(jikanBaseUrl()).hostname;
   } catch {
-    return 'api.jikan.moe';
+    return new URL(defaultJikanBase).hostname;
   }
 };
 
@@ -41,6 +39,7 @@ const FORMAT_ALIASES: Record<string, string> = {
 
 export type MalMappedMedia = {
   mal_id: number;
+  mal_score: number | null;
   anilist_id: number | null;
   title: string;
   title_romaji: string | null;
@@ -128,7 +127,7 @@ const stripHtml = (value: string | null | undefined): string | null => {
 const mapJikanAnime = (rawUnknown: unknown): MalMappedMedia | null => {
   const raw = asRecord(rawUnknown);
   if (!raw) return null;
-  const malId = positiveInt(raw.mal_id);
+  const malId = positiveInt(raw.mal_id ?? raw.malId);
   if (!malId) return null;
 
   const images = asRecord(raw.images);
@@ -136,12 +135,20 @@ const mapJikanAnime = (rawUnknown: unknown): MalMappedMedia | null => {
   const webp = asRecord(images?.webp);
   const cover =
     String(
-      jpg?.large_image_url ?? jpg?.image_url ?? webp?.large_image_url ?? '',
+      jpg?.large_image_url ??
+        jpg?.image_url ??
+        webp?.large_image_url ??
+        raw.imageUrl ??
+        '',
     ).trim() || null;
 
   const titleDefault = String(raw.title ?? '').trim();
-  const titleEnglish = String(raw.title_english ?? '').trim();
-  const titleJapanese = String(raw.title_japanese ?? '').trim();
+  const titleEnglish = String(
+    raw.title_english ?? raw.titleEnglish ?? '',
+  ).trim();
+  const titleJapanese = String(
+    raw.title_japanese ?? raw.titleJapanese ?? '',
+  ).trim();
   const title = titleEnglish || titleDefault || titleJapanese;
   if (!title) return null;
 
@@ -157,15 +164,28 @@ const mapJikanAnime = (rawUnknown: unknown): MalMappedMedia | null => {
     : [];
 
   const aired = asRecord(raw.aired);
+  const synonyms = raw.title_synonyms ?? raw.titleSynonyms;
+  const broadcast = asRecord(raw.broadcast);
+  const localDate = (value: unknown) => {
+    const day = isoDateOnly(value);
+    if (!day || !['JST', 'Asia/Tokyo'].includes(String(broadcast?.timezone)))
+      return day;
+    return tehranBroadcastDate(
+      day,
+      String(broadcast?.time ?? ''),
+      String(broadcast?.day ?? ''),
+    );
+  };
 
   return {
     mal_id: malId,
+    mal_score: validScore(raw.score),
     anilist_id: null,
     title,
     title_romaji: titleDefault || null,
     title_native: titleJapanese || null,
-    synonyms: Array.isArray(raw.title_synonyms)
-      ? raw.title_synonyms.map((s) => String(s).trim()).filter(Boolean)
+    synonyms: Array.isArray(synonyms)
+      ? synonyms.map((s) => String(s).trim()).filter(Boolean)
       : [],
     synopsis: stripHtml(String(raw.synopsis ?? '')),
     cover_image: cover,
@@ -175,12 +195,19 @@ const mapJikanAnime = (rawUnknown: unknown): MalMappedMedia | null => {
     year: positiveInt(raw.year),
     airing_status: mapStatus(raw.status),
     episodes_count: positiveInt(raw.episodes),
-    start_date: isoDateOnly(aired?.from),
-    end_date: isoDateOnly(aired?.to),
+    start_date: localDate(aired?.from ?? raw.startDate),
+    end_date: localDate(aired?.to ?? raw.endDate),
     genres,
     studios,
   };
 };
+
+function validScore(value: unknown) {
+  const score = Number(value);
+  return Number.isFinite(score) && score > 0 && score <= 10
+    ? Math.round(score * 100) / 100
+    : null;
+}
 
 const jikanFetch = async (
   path: string,
@@ -217,14 +244,24 @@ export const searchMalAnime = async (
   const q = query.trim();
   if (q.length < 2) return [];
 
-  const qs = new URLSearchParams({
-    q,
-    limit: String(Math.min(Math.max(limit, 1), 25)),
-    sfw: 'true',
-  });
+  const count = Math.min(Math.max(limit, 1), 25);
+  const edge = jikanBaseUrl() === defaultJikanBase;
+  const qs = new URLSearchParams({ q });
+  if (!edge) {
+    qs.set('limit', String(count));
+    qs.set('sfw', 'true');
+  }
   const json = asRecord(await jikanFetch(`/anime?${qs.toString()}`, options));
   const rows = Array.isArray(json?.data) ? json.data : [];
   return rows
+    .filter(
+      (row) =>
+        !edge ||
+        /^(G|PG|PG-13|R|R-17|R\+)(?:$|\s)/i.test(
+          String(asRecord(row)?.rating ?? ''),
+        ),
+    )
+    .slice(0, count)
     .map((row) => mapJikanAnime(row))
     .filter((row): row is MalMappedMedia => row != null);
 };
@@ -236,7 +273,10 @@ export const fetchMalAnimeById = async (
   const id = positiveInt(malId);
   if (!id) return null;
   const json = asRecord(await jikanFetch(`/anime/${id}/full`, options));
-  return mapJikanAnime(json?.data);
+  const media = mapJikanAnime(json?.data);
+  if (media?.mal_id !== id)
+    throw new JikanClientError('Unexpected MAL record', 502);
+  return media;
 };
 
 /** MAL score is typically 0–10. Returns null when Jikan has no score. */
@@ -249,8 +289,6 @@ export const fetchMalScoreById = async (
   const json = asRecord(await jikanFetch(`/anime/${id}`, options));
   const data = asRecord(json?.data);
   if (!data) return null;
-  const score =
-    typeof data.score === 'number' ? data.score : Number(data.score);
-  if (!Number.isFinite(score) || score <= 0) return null;
-  return Math.round(score * 100) / 100;
+  if (Number(data.mal_id ?? data.malId) !== id) return null;
+  return validScore(data.score);
 };
