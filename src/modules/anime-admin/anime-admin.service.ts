@@ -1388,30 +1388,30 @@ export class AnimeAdminService {
             null,
           videoFileType,
         });
-        try {
-          const saved = await episodeRepo.save(entity);
-          created.push({
-            id: saved.id,
-            anime_id: animeId,
-            episode_number: saved.episodeNumber ?? 0,
-            title: saved.title,
-            download_link: saved.downloadLink,
-            video_file_type: normalizeEpisodeVideoFileType(saved.videoFileType),
-          });
-        } catch (err: unknown) {
-          const code =
-            typeof err === 'object' &&
-            err != null &&
-            'code' in err &&
-            typeof (err as { code: unknown }).code === 'string'
-              ? (err as { code: string }).code
-              : '';
-          if (code === '23505') {
-            skipped += 1;
-            continue;
-          }
-          throw err;
+        // A unique violation aborts the PostgreSQL transaction even if caught.
+        const inserted = await episodeRepo
+          .createQueryBuilder()
+          .insert()
+          .values(entity)
+          .orIgnore()
+          .returning(['id', 'episodeNumber'])
+          .updateEntity(false)
+          .execute();
+        const saved = inserted.raw[0] as
+          | { id: string; episode_number: string }
+          | undefined;
+        if (!saved) {
+          skipped += 1;
+          continue;
         }
+        created.push({
+          id: saved.id,
+          anime_id: animeId,
+          episode_number: Number(saved.episode_number),
+          title: entity.title,
+          download_link: entity.downloadLink,
+          video_file_type: videoFileType,
+        });
       }
     });
 

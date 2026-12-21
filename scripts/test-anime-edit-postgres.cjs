@@ -45,10 +45,15 @@ let baseUrl;
 
 async function request(
   path,
-  { session, data, status = data === undefined ? 200 : 201 } = {},
+  {
+    session,
+    data,
+    method = data === undefined ? 'GET' : 'POST',
+    status = method === 'POST' ? 201 : 200,
+  } = {},
 ) {
   const response = await fetch(baseUrl + path, {
-    method: data === undefined ? 'GET' : 'POST',
+    method,
     headers: {
       ...(session && { 'x-portal-token': session }),
       ...(data !== undefined && { 'content-type': 'application/json' }),
@@ -275,6 +280,107 @@ async function runCases(a, b, provider, caseIndex) {
   );
 }
 
+async function checkEpisodeFileSaves(session) {
+  const animeRepo = repo('Anime');
+  const target = await animeRepo.save({ title: 'Target season' });
+  const other = await animeRepo.save({ title: 'Other season' });
+  const endpoint = '/anime-admin/episodes';
+  const original = 'https://t.me/ShioriUploadBot?start=get_10001';
+  const replacement = 'https://t.me/ShioriUploadBot?start=get_10002';
+  const add = (animeId) =>
+    request(endpoint, {
+      session,
+      data: {
+        anime_id: animeId,
+        episode_number: 2,
+        download_link: original,
+        video_file_type: 'softsub',
+      },
+    });
+  const counters = async () =>
+    Promise.all(
+      ['UserNotification', 'TelegramDmOutbox', 'ChannelPostDraft'].map((name) =>
+        repo(name).count(),
+      ),
+    );
+  const before = await counters();
+  const unrelated = await add(other.id);
+  const added = await add(target.id);
+  assert.notEqual(added.id, unrelated.id);
+  const episodeRepo = repo('AnimeEpisode');
+  const empty = await episodeRepo.save({
+    animeId: target.id,
+    episodeNumber: 3,
+    videoFileType: 'softsub',
+  });
+  await request(endpoint + '/' + empty.id, {
+    session,
+    method: 'PUT',
+    data: { download_link: original },
+  });
+  const linked = await episodeRepo.findOneByOrFail({ id: empty.id });
+  assert.equal(linked.animeId, target.id);
+  assert.equal(Number(linked.episodeNumber), 3);
+  assert.equal(linked.downloadLink, original);
+  const previous = await episodeRepo.findOneByOrFail({ id: unrelated.id });
+  assert.equal(
+    (await episodeRepo.findOneByOrFail({ id: added.id })).animeId,
+    target.id,
+  );
+  await request(endpoint + '/' + added.id, {
+    session,
+    method: 'PUT',
+    data: { download_link: replacement },
+  });
+  const after = await episodeRepo.findOneByOrFail({ id: added.id });
+  assert.equal(after.animeId, target.id);
+  assert.equal(Number(after.episodeNumber), 2);
+  assert.equal(after.downloadLink, replacement);
+  assert.deepEqual(
+    await episodeRepo.findOneByOrFail({ id: unrelated.id }),
+    previous,
+  );
+  assert.deepEqual(await counters(), before);
+  await db.query(
+    "CREATE UNIQUE INDEX episodes_unique_per_anime_episode ON episodes (anime_id, episode_number, COALESCE(video_file_type, 'softsub'))",
+  );
+  const batch = await request(
+    '/anime-admin/anime/' + target.id + '/episodes/batch',
+    {
+      session,
+      data: {
+        episodes: [
+          {
+            episode_number: 2,
+            download_link: original,
+            video_file_type: 'softsub',
+          },
+          {
+            episode_number: 4,
+            download_link: original,
+            video_file_type: 'softsub',
+          },
+        ],
+      },
+    },
+  );
+  assert.equal(batch.skipped, 1);
+  assert.equal(batch.inserted, 1);
+  assert.equal(batch.items[0].episode_number, 4);
+  assert.equal(batch.items[0].anime_id, target.id);
+  assert.equal(
+    (await episodeRepo.findOneByOrFail({ id: added.id })).downloadLink,
+    replacement,
+  );
+  assert.deepEqual(await counters(), before);
+  console.log(
+    'PASS batch skips an occupied episode, registers the next and sends no notifications',
+  );
+  console.log(
+    'PASS authenticated episode add/attach/replace, same-number decoy unchanged, no notifications, DMs or drafts',
+  );
+}
+
 async function main() {
   await db.initialize();
   const existing = await db.query(
@@ -316,6 +422,7 @@ async function main() {
   ]);
   await runCases(a, b, 'AniList', 1);
   await runCases(a, b, 'MAL', 2);
+  await checkEpisodeFileSaves(a);
   console.log(
     'PASS 12 authenticated HTTP scenarios, with two distinct admin sessions',
   );
