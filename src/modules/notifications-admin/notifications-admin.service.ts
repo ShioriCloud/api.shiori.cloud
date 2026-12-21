@@ -149,10 +149,7 @@ export class NotificationsAdminService {
     };
   }
 
-  async notifyEpisodeRelease(
-    dto: NotifyEpisodeReleaseDto,
-    createdBy: string | number | null,
-  ): Promise<EpisodeReleaseNotifyResult> {
+  private async episodeContext(dto: NotifyEpisodeReleaseDto) {
     const anime = await this.animeRepo.findOne({ where: { id: dto.animeId } });
     if (!anime) throw new NotFoundException('anime not found');
 
@@ -163,41 +160,19 @@ export class NotificationsAdminService {
       throw new BadRequestException('episode not found for this anime');
     }
 
-    if (!dto.forceResend) {
-      const existingRows = await this.campaignsRepo.find({
-        where: {
-          kind: 'new_episode',
-          animeId: dto.animeId,
-          episodeNumber: dto.episodeNumber,
-        },
-        order: { createdAt: 'DESC' },
-        take: 1,
-      });
-      const existing = existingRows[0];
-      if (existing) {
-        return {
-          ok: true,
-          already_sent: true,
-          campaign_id: existing.id,
-          inbox_created: existing.recipientCount ?? 0,
-          telegram_candidates: 0,
-          telegram_sent: existing.telegramSentCount ?? 0,
-        };
-      }
-    }
+    const existingRows = await this.campaignsRepo.find({
+      where: {
+        kind: 'new_episode',
+        animeId: dto.animeId,
+        episodeNumber: dto.episodeNumber,
+      },
+      order: { createdAt: 'DESC' },
+      take: 1,
+    });
+    return { anime, existing: existingRows[0] };
+  }
 
-    const animeTitle = pickAnimeTitle(anime);
-    const title = 'قسمت جدید منتشر شد';
-    const message = buildEpisodeReleaseInboxMessage(
-      dto.episodeNumber,
-      animeTitle,
-    );
-    const telegramMessage = buildEpisodeReleaseTelegramMessage(
-      dto.episodeNumber,
-      animeTitle,
-    );
-    const href = `/anime/${dto.animeId}`;
-
+  private async episodeRecipients(dto: NotifyEpisodeReleaseDto) {
     const prefOn = (value: unknown): boolean => {
       if (value === false || value === 0 || value === '0') return false;
       if (value === 'f' || value === 'false' || value === 'FALSE') return false;
@@ -225,6 +200,135 @@ export class NotificationsAdminService {
       prefOn(row.notify_new_episode),
     );
 
+    const telegramUserIds = recipients
+      .filter((row) => prefOn(row.notify_telegram_dm))
+      .map((row) => Number(row.telegram_user_id))
+      .filter((id) => Number.isFinite(id) && id > 0);
+
+    return { inboxRecipients, telegramUserIds };
+  }
+
+  private readonly pendingEpisodes = new Map<
+    string,
+    { token: string; digest: string; until: number }
+  >();
+
+  private episodeDigest(
+    dto: NotifyEpisodeReleaseDto,
+    title: string,
+    previous: string | undefined,
+    recipients: Awaited<
+      ReturnType<NotificationsAdminService['episodeRecipients']>
+    >,
+  ) {
+    return createHash('sha256')
+      .update(
+        JSON.stringify([
+          dto.animeId,
+          dto.episodeNumber,
+          title,
+          previous,
+          dto.miniAppBaseUrl,
+          dto.sendTelegram !== false,
+          recipients.inboxRecipients
+            .map((row) => String(row.telegram_user_id))
+            .sort(),
+          dto.sendTelegram === false
+            ? []
+            : [...recipients.telegramUserIds].sort(),
+        ]),
+      )
+      .digest('hex');
+  }
+
+  async previewEpisode(dto: NotifyEpisodeReleaseDto, actor: string | number) {
+    const { anime, existing } = await this.episodeContext(dto);
+    const { inboxRecipients, telegramUserIds } =
+      await this.episodeRecipients(dto);
+    const title = pickAnimeTitle(anime);
+    const confirmation = randomUUID();
+    const now = Date.now();
+    for (const [key, entry] of this.pendingEpisodes) {
+      if (entry.until <= now) this.pendingEpisodes.delete(key);
+    }
+    this.pendingEpisodes.set(String(actor), {
+      token: confirmation,
+      until: now + 300000,
+      digest: this.episodeDigest(dto, title, existing?.id, {
+        inboxRecipients,
+        telegramUserIds,
+      }),
+    });
+    return {
+      confirmation,
+      anime_title: title,
+      message: buildEpisodeReleaseInboxMessage(dto.episodeNumber, title),
+      inbox: inboxRecipients.length,
+      telegram: dto.sendTelegram === false ? 0 : telegramUserIds.length,
+      already_sent: Boolean(existing),
+    };
+  }
+
+  async notifyEpisodeRelease(
+    dto: NotifyEpisodeReleaseDto,
+    createdBy: string | number | null,
+    source: 'dashboard' | 'automation' = 'dashboard',
+  ): Promise<EpisodeReleaseNotifyResult> {
+    const { anime, existing } = await this.episodeContext(dto);
+    const recipients =
+      source === 'dashboard' ? await this.episodeRecipients(dto) : null;
+    if (recipients) {
+      const actor = String(createdBy);
+      const pending = this.pendingEpisodes.get(actor);
+      if (pending && pending.token === dto.confirmation)
+        this.pendingEpisodes.delete(actor);
+      if (
+        !pending ||
+        pending.token !== dto.confirmation ||
+        pending.until <= Date.now() ||
+        Boolean(existing) !== Boolean(dto.forceResend) ||
+        pending.digest !==
+          this.episodeDigest(
+            dto,
+            pickAnimeTitle(anime),
+            existing?.id,
+            recipients,
+          ) ||
+        (!recipients.inboxRecipients.length &&
+          (dto.sendTelegram === false || !recipients.telegramUserIds.length))
+      ) {
+        throw new BadRequestException(
+          'پیش‌نمایش معتبر نیست یا مخاطبان و سابقهٔ ارسال تغییر کرده‌اند. دوباره بررسی کنید.',
+        );
+      }
+    }
+    if (!dto.forceResend) {
+      if (existing) {
+        return {
+          ok: true,
+          already_sent: true,
+          campaign_id: existing.id,
+          inbox_created: existing.recipientCount ?? 0,
+          telegram_candidates: 0,
+          telegram_sent: existing.telegramSentCount ?? 0,
+        };
+      }
+    }
+
+    const animeTitle = pickAnimeTitle(anime);
+    const title = 'قسمت جدید منتشر شد';
+    const message = buildEpisodeReleaseInboxMessage(
+      dto.episodeNumber,
+      animeTitle,
+    );
+    const telegramMessage = buildEpisodeReleaseTelegramMessage(
+      dto.episodeNumber,
+      animeTitle,
+    );
+    const href = `/anime/${dto.animeId}`;
+
+    const { inboxRecipients, telegramUserIds } =
+      recipients ?? (await this.episodeRecipients(dto));
     const createdById =
       createdBy == null || createdBy === ''
         ? null
@@ -263,11 +367,6 @@ export class NotificationsAdminService {
 
       return savedCampaign;
     });
-
-    const telegramUserIds = recipients
-      .filter((row) => prefOn(row.notify_telegram_dm))
-      .map((row) => Number(row.telegram_user_id))
-      .filter((id) => Number.isFinite(id) && id > 0);
 
     let telegramSent = 0;
     let telegramQueued = 0;
@@ -510,6 +609,9 @@ export class NotificationsAdminService {
       };
     }
     const pending = this.pendingBroadcasts.get(actor);
+    if (pending?.token === dto.confirmation && pending?.digest !== digest) {
+      this.pendingBroadcasts.delete(actor);
+    }
     if (
       !pending ||
       pending.token !== dto.confirmation ||

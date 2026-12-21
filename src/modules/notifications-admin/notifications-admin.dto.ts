@@ -53,6 +53,10 @@ export class SendBroadcastDto {
 }
 
 export class NotifyEpisodeReleaseDto {
+  @IsOptional()
+  @IsUUID()
+  confirmation?: string;
+
   @IsUUID()
   animeId!: string;
 

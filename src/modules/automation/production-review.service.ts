@@ -256,6 +256,7 @@ export class ProductionReviewService {
             forceResend: false,
           },
           result.actor,
+          'automation',
         );
       } catch {
         status = 'failed';

@@ -33,6 +33,17 @@ export class NotificationsAdminController {
     return this.notificationsAdminService.listCampaigns(query);
   }
 
+  @Post('notify-episode/preview')
+  previewEpisode(
+    @Req() req: PortalAuthedRequest,
+    @Body() body: NotifyEpisodeReleaseDto,
+  ) {
+    return this.notificationsAdminService.previewEpisode(
+      body,
+      req.portalTelegramUserId,
+    );
+  }
+
   @Post('notify-episode')
   @ApiOperation({ summary: 'Notify users about a new episode release' })
   notifyEpisodeRelease(
@@ -42,6 +53,7 @@ export class NotificationsAdminController {
     return this.notificationsAdminService.notifyEpisodeRelease(
       body,
       req.portalTelegramUserId,
+      'dashboard',
     );
   }
 
