@@ -10,7 +10,6 @@ import { normalizeSlug } from '../../common/slug.util';
 import {
   SHIORI_WEEKDAYS,
   resolveShioriAiringPlan,
-  resolveShioriNextAiring,
 } from '../../common/shiori-next-airing.util';
 import {
   normalizeEpisodeVideoFileType,
@@ -97,6 +96,7 @@ export type AnimeCardDto = {
 };
 
 /** Weekly grid: episodic Shiori titles. MOVIE (and other formats) stay out. */
+type LiveSlot = { episode: number; airingAt: number };
 const SHIORI_WEEKLY_SCHEDULE_FORMATS = [
   'TV',
   'TV_SHORT',
@@ -632,6 +632,7 @@ export class AnimeCatalogService {
       translatorLinks,
       studioLinks,
       seriesMember,
+      live,
     ] = await Promise.all([
       this.loadGenresForAnimeIds([id]),
       this.episodeRepo.find({
@@ -657,8 +658,10 @@ export class AnimeCatalogService {
         where: { animeId: id },
         relations: { series: true },
       }),
+      this.catalogAirings([anime]),
     ]);
 
+    const plan = this.catalogPlan(anime, live);
     // Run series + AVG size in parallel after episodes are known (AVG needs link keys).
     const [series, averageEpisodeSizeBytes] = await Promise.all([
       (async () => {
@@ -684,26 +687,12 @@ export class AnimeCatalogService {
       this.getAverageEpisodeSizeBytes(episodes),
     ]);
 
-    let maxPublishedEpisode: number | null = null;
-    for (const episode of episodes) {
-      const n = Number(episode.episodeNumber);
-      if (Number.isFinite(n) && n > (maxPublishedEpisode ?? 0)) {
-        maxPublishedEpisode = n;
-      }
-    }
-
     return {
       ...this.toCard(anime, genreMap.get(id) ?? []),
       shioriScore: this.num(anime.shioriScore),
-      next_airing: resolveShioriNextAiring({
-        airingStatus: anime.airingStatus,
-        airingWeekday: anime.airingWeekday,
-        airingTime: anime.airingTime,
-        nextAiringDate: anime.nextAiringDate,
-        startDate: anime.startDate,
-        maxPublishedEpisode,
-        episodesCount: anime.episodesCount,
-      }),
+      next_airing: plan
+        ? { episode: plan.episode, airing_at: plan.airing_at }
+        : null,
       average_episode_size_bytes: averageEpisodeSizeBytes,
       episodes: episodes.map((e) => {
         const video_file_type = normalizeEpisodeVideoFileType(e.videoFileType);
@@ -868,7 +857,7 @@ export class AnimeCatalogService {
   /**
    * Catalog-only weekly schedule: RELEASING and upcoming (NOT_YET_RELEASED)
    * titles with airing_weekday set. Episodic formats only (TV / ONA / donghua /
-   * OVA / specials). Movies stay out. Independent of AniList availability.
+   * OVA / specials). Movies stay out. Local slots remain available on AniList failures.
    */
   async listShioriAiringSchedule() {
     const emptySchedule = this.buildEmptyAiringSchedule();
@@ -896,46 +885,23 @@ export class AnimeCatalogService {
     const ids = rows.map((row) => row.id);
     const genreMap = await this.loadGenresForAnimeIds(ids);
 
-    // Calendar progression when start_date is set; max episode floors "next"
-    // and remains the full fallback for titles without start_date.
-    const episodeMaxRows = await this.episodeRepo
-      .createQueryBuilder('ep')
-      .select('ep.anime_id', 'animeId')
-      .addSelect('MAX(ep.episode_number)', 'maxEpisode')
-      .where('ep.anime_id IN (:...ids)', { ids })
-      .groupBy('ep.anime_id')
-      .getRawMany<{
-        animeId: string;
-        maxEpisode: string | null;
-      }>();
-
-    const maxByAnime = new Map<string, number>();
-    for (const row of episodeMaxRows) {
-      const n = Number(row.maxEpisode);
-      if (Number.isFinite(n) && n > 0) maxByAnime.set(String(row.animeId), n);
-    }
-
     const schedule = { ...emptySchedule };
+    const live = await this.catalogAirings(rows);
     const weekdaySet = new Set<string>(SHIORI_WEEKDAYS);
 
     for (const anime of rows) {
       if (!isShioriWeeklyScheduleFormat(anime.format)) continue;
-      const maxEp = maxByAnime.get(anime.id);
-      const plan = resolveShioriAiringPlan({
-        airingStatus: anime.airingStatus,
-        airingWeekday: anime.airingWeekday,
-        airingTime: anime.airingTime,
-        nextAiringDate: anime.nextAiringDate,
-        startDate: anime.startDate,
-        maxPublishedEpisode: maxEp ?? null,
-        episodesCount: anime.episodesCount,
-      });
+      const plan = this.catalogPlan(anime, live);
       if (!plan || !weekdaySet.has(plan.weekday) || !schedule[plan.weekday]) {
         continue;
       }
 
-      const timeRaw = String(anime.airingTime ?? '').trim();
-      const displayTime = timeRaw ? this.formatAiringTimeFa(timeRaw) : '';
+      const displayTime = new Intl.DateTimeFormat('fa-IR', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+        timeZone: 'Asia/Tehran',
+      }).format(new Date(plan.airing_at * 1000));
 
       schedule[plan.weekday].push({
         id:
@@ -964,20 +930,92 @@ export class AnimeCatalogService {
     return { schedule, currentSeason, currentYear };
   }
 
-  private formatAiringTimeFa(hhmm: string): string {
-    const match = String(hhmm)
-      .trim()
-      .match(/^(\d{1,2}):(\d{2})$/);
-    if (!match) return hhmm;
-    const hour = Number(match[1]);
-    const minute = Number(match[2]);
-    if (!Number.isFinite(hour) || !Number.isFinite(minute)) return hhmm;
-    const persianDigits = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
-    const toFa = (n: number, width = 2) =>
-      String(n)
-        .padStart(width, '0')
-        .replace(/[0-9]/g, (d) => persianDigits[Number(d)] ?? d);
-    return `${toFa(hour)}:${toFa(minute)}`;
+  private catalogPlan(anime: Anime, live: Map<number, LiveSlot | undefined>) {
+    return resolveShioriAiringPlan({
+      live: live.get(Number(anime.anilistId)),
+      airingStatus: anime.airingStatus,
+      airingWeekday: anime.airingWeekday,
+      airingTime: anime.airingTime,
+      startDate: anime.startDate,
+      episodesCount: anime.episodesCount,
+    });
+  }
+
+  // Cache by AniList ID so detail and weekly requests share in-flight lookups,
+  // including negative results. Reapply local overrides on every read.
+  private catalogCache = new Map<
+    number,
+    { until: number; result: Promise<LiveSlot | undefined> }
+  >();
+
+  private async catalogAirings(rows: Anime[]) {
+    const ids = [
+      ...new Set(
+        rows
+          .filter((a) =>
+            ['RELEASING', 'NOT_YET_RELEASED'].includes(String(a.airingStatus)),
+          )
+          .map((a) => Number(a.anilistId))
+          .filter((id) => id > 0),
+      ),
+    ];
+    const now = Date.now();
+    for (const [id, entry] of this.catalogCache)
+      if (entry.until <= now) this.catalogCache.delete(id);
+    const missing = ids.filter((id) => !this.catalogCache.has(id));
+    if (missing.length) {
+      const batch = this.fetchCatalogAirings(missing);
+      for (const id of missing) {
+        const entry = {
+          until: now + 60_000,
+          result: batch.then((slots) => slots.get(id)),
+        };
+        this.catalogCache.set(id, entry);
+      }
+    }
+    return new Map(
+      await Promise.all(
+        ids.map(async (id) => {
+          const entry = this.catalogCache.get(id)!;
+          const slot = await entry.result;
+          if (slot) entry.until = Math.min(entry.until, slot.airingAt * 1000);
+          return [id, slot] as const;
+        }),
+      ),
+    );
+  }
+
+  private async fetchCatalogAirings(ids: number[]) {
+    const entries = new Map<number, { episode: number; airingAt: number }>();
+    const signal = AbortSignal.timeout(3500);
+    try {
+      for (let i = 0; i < ids.length; i += 50) {
+        const batch = ids.slice(i, i + 50);
+        const res = await fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query:
+              'query ($ids: [Int]) { Page(perPage: 50) { media(type: ANIME, id_in: $ids) { id nextAiringEpisode { airingAt episode } airingSchedule(notYetAired: true, perPage: 1) { nodes { airingAt episode } } } } }',
+            variables: { ids: batch },
+          }),
+        });
+        if (!res.ok) break;
+        const json = await res.json();
+        for (const media of json?.data?.Page?.media ?? []) {
+          const next = this.resolveUpcomingAiring(
+            media,
+            Math.floor(Date.now() / 1000) + 1,
+            0,
+          );
+          if (batch.includes(media.id) && next) entries.set(media.id, next);
+        }
+      }
+    } catch {
+      this.logger.warn('AniList schedule unavailable, using local slots');
+    }
+    return entries;
   }
 
   private stableNumericId(uuid: string): number {

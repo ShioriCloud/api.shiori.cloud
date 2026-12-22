@@ -200,37 +200,24 @@ function normalizeEpisodesCount(value: number | null | undefined): number {
   return DEFAULT_EPISODES_COUNT;
 }
 
-function normalizePublishedEpisode(value: number | null | undefined): number {
-  const n = Number(value);
-  if (Number.isFinite(n) && n > 0) return Math.floor(n);
-  return 0;
-}
-
 function slotUnixSec(ep1At: number, episode: number): number {
   return ep1At + (episode - 1) * WEEK_SEC;
 }
 
 /**
  * Weekly schedule progression from catalog start_date + weekday/time + episodes_count.
- * Advances on the calendar even when uploads lag. Published max is only a floor so we
- * never label an already-released episode as "next", and so delayed titles with
- * next_airing_date keep the episode that still needs to drop.
+ * Broadcast numbers are independent of local episode availability.
  */
 export function resolveShioriAiringPlan(
   input: {
     airingStatus?: string | null;
     airingWeekday?: string | null;
     airingTime?: string | null;
-    nextAiringDate?: string | null;
+    live?: { airingAt: number; episode: number } | null;
     /** Series premiere date (YYYY-MM-DD, Tehran calendar day). */
     startDate?: string | Date | null;
     /** Catalog total; defaults to 12 when empty. */
     episodesCount?: number | null;
-    /**
-     * Highest published episode. Floors the next-episode number; also used as the
-     * full fallback when startDate is missing.
-     */
-    maxPublishedEpisode?: number | null;
   },
   nowMs = Date.now(),
 ): ShioriAiringPlan | null {
@@ -247,8 +234,6 @@ export function resolveShioriAiringPlan(
   if (!(SHIORI_WEEKDAYS as readonly string[]).includes(weekday)) return null;
 
   const total = normalizeEpisodesCount(input.episodesCount);
-  const published = normalizePublishedEpisode(input.maxPublishedEpisode);
-  const uploadNext = published + 1;
   const nowSec = Math.floor(nowMs / 1000);
 
   const ep1At = resolveEpisode1UnixSec(
@@ -258,84 +243,38 @@ export function resolveShioriAiringPlan(
     time.minute,
   );
 
-  let episode: number;
-  let airingAt: number;
+  const live = input.live;
+  if (
+    live &&
+    live.airingAt > nowSec &&
+    Number.isInteger(live.episode) &&
+    live.episode > 0
+  ) {
+    const day = persianWeekdayFromUnixSec(live.airingAt);
+    if (day)
+      return { weekday: day, episode: live.episode, airing_at: live.airingAt };
+  }
 
   if (ep1At != null) {
-    let calendarEp: number | null = null;
-    for (let n = 1; n <= total; n++) {
-      if (slotUnixSec(ep1At, n) > nowSec) {
-        calendarEp = n;
-        break;
-      }
+    for (let episode = 1; episode <= total; episode++) {
+      const at = slotUnixSec(ep1At, episode);
+      if (at > nowSec)
+        return { episode, airing_at: at, weekday: weekday as ShioriWeekday };
     }
-    if (calendarEp == null) return null;
-
-    // Calendar leads when uploads lag; published max only prevents going backwards.
-    episode = Math.max(calendarEp, uploadNext);
-    if (episode > total) return null;
-
-    airingAt = slotUnixSec(ep1At, episode);
-    if (airingAt <= nowSec) {
-      const nextAt = nextTehranOccurrenceUnixSec(
-        weekday,
-        time.hour,
-        time.minute,
-        nowMs,
-      );
-      if (nextAt == null || nextAt <= 0) return null;
-      airingAt = nextAt;
-    }
-  } else {
-    // No start_date yet — keep a simple next weekly slot (legacy).
-    if (published >= total) return null;
-    episode = uploadNext > 1 ? uploadNext : 1;
-    if (episode > total) return null;
-    const nextAt = nextTehranOccurrenceUnixSec(
-      weekday,
-      time.hour,
-      time.minute,
-      nowMs,
-    );
-    if (nextAt == null || nextAt <= 0) return null;
-    airingAt = nextAt;
+    return null;
   }
 
-  const overrideAt = tehranDateHhmmToUnixSec(
-    input.nextAiringDate,
+  // Without a premiere date only an upcoming title has a known number.
+  if (status !== 'NOT_YET_RELEASED') return null;
+  const at = nextTehranOccurrenceUnixSec(
+    weekday,
     time.hour,
     time.minute,
+    nowMs,
   );
-  if (overrideAt != null && overrideAt > nowSec) {
-    const overrideWeekday = persianWeekdayFromUnixSec(overrideAt);
-    if (!overrideWeekday) return null;
-
-    // Manual date = "this delayed episode still". Prefer the next unpublished
-    // number; if nothing is uploaded yet, keep the last due calendar episode
-    // (the one whose original slot already passed) instead of jumping ahead.
-    let overrideEpisode = uploadNext > 1 ? uploadNext : episode;
-    if (ep1At != null && published <= 0) {
-      let lastDue = 0;
-      for (let n = 1; n <= total; n++) {
-        if (slotUnixSec(ep1At, n) <= nowSec) lastDue = n;
-        else break;
-      }
-      if (lastDue > 0) overrideEpisode = lastDue;
-    }
-    if (overrideEpisode > total) return null;
-
-    return {
-      episode: overrideEpisode,
-      airing_at: overrideAt,
-      weekday: overrideWeekday,
-    };
-  }
-
-  return {
-    episode,
-    airing_at: airingAt,
-    weekday: weekday as ShioriWeekday,
-  };
+  return at == null
+    ? null
+    : { episode: 1, airing_at: at, weekday: weekday as ShioriWeekday };
 }
 
 export function resolveShioriNextAiring(
