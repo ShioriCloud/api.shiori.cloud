@@ -187,11 +187,11 @@ export class AnimeCommentsAdminService {
 
   async removeComment(commentId: string) {
     const id = String(commentId ?? '').trim();
-    const comment = await this.commentsRepo.findOne({ where: { id } });
-    if (!comment) throw new NotFoundException('Comment not found');
-    comment.isDeleted = true;
-    await this.commentsRepo.save(comment);
-    await this.reportsRepo.delete({ commentId: id });
+    await this.commentsRepo.manager.transaction(async (manager) => {
+      const result = await manager.update(AnimeComment, { id }, { isDeleted: true });
+      if (!result.affected) throw new NotFoundException('Comment not found');
+      await manager.delete(AnimeCommentReport, { commentId: id });
+    });
     return { ok: true as const };
   }
 
