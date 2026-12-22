@@ -9,6 +9,9 @@ export class AnimeGenre {
   @Column({ type: 'text', unique: true })
   slug: string;
 
+  @Column({ type: 'text', nullable: true })
+  alias?: string | null;
+
   @Column({ type: 'text', name: 'name_en', nullable: true })
   nameEn: string | null;
 

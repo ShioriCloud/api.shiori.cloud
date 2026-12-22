@@ -9,6 +9,9 @@ export class AnimeStudio {
   @Column({ type: 'text', unique: true })
   slug: string;
 
+  @Column({ type: 'text', nullable: true })
+  alias?: string | null;
+
   @Column({ type: 'text' })
   name: string;
 

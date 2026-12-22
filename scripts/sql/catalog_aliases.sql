@@ -1,0 +1,5 @@
+BEGIN;
+ALTER TABLE genres ADD COLUMN IF NOT EXISTS alias text;
+ALTER TABLE studios ADD COLUMN IF NOT EXISTS alias text;
+ALTER TABLE translators ADD COLUMN IF NOT EXISTS alias text;
+COMMIT;

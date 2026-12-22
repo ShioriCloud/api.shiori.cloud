@@ -170,10 +170,24 @@ export class AnimeAdminService {
     return trimmed;
   }
 
-  private toGenre(g: AnimeGenre) {
+  private catalogAlias(value: unknown) {
+    if (value != null && typeof value !== 'string')
+      throw new BadRequestException('نام جایگزین باید متن باشد');
+    return String(value ?? '').trim() || null;
+  }
+
+  private catalogSearch(fields: string[]) {
+    const normalize = (field: string) =>
+      `regexp_replace(translate(lower(${field}), 'يىك', 'ییک'), '[[:space:]‌ـَُِّْ]+', '', 'g')`;
+    return fields.map(field => `strpos(${normalize(field)}, ${normalize(':term')}) > 0`).join(' OR ');
+  }
+
+  private toGenre(g: AnimeGenre & { animeCount?: number }) {
     return {
       id: g.id,
       slug: g.slug,
+      alias: g.alias,
+      anime_count: g.animeCount,
       name_en: g.nameEn,
       name_fa: g.nameFa,
       image_url: g.imageUrl,
@@ -184,6 +198,7 @@ export class AnimeAdminService {
     return {
       id: s.id,
       slug: s.slug,
+      alias: s.alias,
       name: s.name,
       anime_count: s._animeCount ?? 0,
     };
@@ -195,6 +210,7 @@ export class AnimeAdminService {
     return {
       id: t.id,
       slug: t.slug,
+      alias: t.alias,
       name: t.name,
       avatar_url: t.avatarUrl,
       cover_url: t.coverUrl,
@@ -1661,11 +1677,9 @@ export class AnimeAdminService {
     const { paginate, page, limit, sortOrder } = this.catalogListPaging(query);
     const qb = this.genreRepo.createQueryBuilder('g');
     if (query?.search?.trim()) {
-      const term = `%${query.search.trim().toLowerCase()}%`;
-      qb.where(
-        'LOWER(g.slug) LIKE :term OR LOWER(g.name_en) LIKE :term OR LOWER(g.name_fa) LIKE :term',
-        { term },
-      );
+      qb.where(this.catalogSearch(['g.slug', 'g.alias', 'g.name_en', 'g.name_fa']), {
+        term: query.search.trim(),
+      });
     }
 
     const sortBy = query?.sortBy;
@@ -1685,16 +1699,21 @@ export class AnimeAdminService {
       qb.orderBy('g.slug', 'ASC');
     }
 
-    if (!paginate) {
-      return (await qb.getMany()).map((g) => this.toGenre(g));
-    }
-
-    const [rows, total] = await qb
-      .skip((page - 1) * limit)
-      .take(limit)
-      .getManyAndCount();
+    const [rows, total] = paginate
+      ? await qb.skip((page - 1) * limit).take(limit).getManyAndCount()
+      : [await qb.getMany(), 0];
+    const counts = rows.length ? await this.genreLinkRepo
+      .createQueryBuilder('l')
+      .select('l.genreId', 'id')
+      .addSelect('COUNT(DISTINCT l.animeId)', 'count')
+      .where('l.genreId IN (:...ids)', { ids: rows.map(row => row.id) })
+      .groupBy('l.genreId')
+      .getRawMany<{ id: string; count: string }>() : [];
+    const byId = new Map(counts.map(row => [row.id, Number(row.count)]));
+    const items = rows.map(g => this.toGenre({ ...g, animeCount: byId.get(g.id) ?? 0 }));
+    if (!paginate) return items;
     return this.catalogListResult(
-      rows.map((g) => this.toGenre(g)),
+      items,
       total,
       page,
       limit,
@@ -1706,6 +1725,7 @@ export class AnimeAdminService {
     const id = body.id ? String(body.id) : null;
     if (id) {
       const genre = await this.genreRepo.findOne({ where: { id } });
+      if (genre && body.alias !== undefined) genre.alias = this.catalogAlias(body.alias);
       if (!genre) throw new NotFoundException('Genre not found');
       const slug =
         body.slug !== undefined ? String(body.slug).trim() : genre.slug;
@@ -1732,6 +1752,7 @@ export class AnimeAdminService {
     const imageRaw =
       (body.image_url as string) ?? (body.imageUrl as string) ?? null;
     const genre = this.genreRepo.create({
+      alias: this.catalogAlias(body.alias),
       slug,
       nameEn: (body.name_en as string) ?? (body.nameEn as string) ?? null,
       nameFa: (body.name_fa as string) ?? (body.nameFa as string) ?? null,
@@ -1758,9 +1779,8 @@ export class AnimeAdminService {
     const { paginate, page, limit, sortOrder } = this.catalogListPaging(query);
     const qb = this.studioRepo.createQueryBuilder('s');
     if (query?.search?.trim()) {
-      const term = `%${query.search.trim().toLowerCase()}%`;
-      qb.where('LOWER(s.slug) LIKE :term OR LOWER(s.name) LIKE :term', {
-        term,
+      qb.where(this.catalogSearch(['s.slug', 's.alias', 's.name']), {
+        term: query.search.trim(),
       });
     }
 
@@ -1805,6 +1825,7 @@ export class AnimeAdminService {
     const id = body.id ? String(body.id) : null;
     if (id) {
       const studio = await this.studioRepo.findOne({ where: { id } });
+      if (studio && body.alias !== undefined) studio.alias = this.catalogAlias(body.alias);
       if (!studio) throw new NotFoundException('Studio not found');
       if (body.slug !== undefined) studio.slug = String(body.slug).trim();
       if (body.name !== undefined) studio.name = String(body.name).trim();
@@ -1815,7 +1836,7 @@ export class AnimeAdminService {
     if (!slug || !name)
       throw new BadRequestException('slug and name are required');
     return this.toStudio(
-      await this.studioRepo.save(this.studioRepo.create({ slug, name })),
+      await this.studioRepo.save(this.studioRepo.create({ slug, name, alias: this.catalogAlias(body.alias) })),
     );
   }
 
@@ -1896,9 +1917,8 @@ export class AnimeAdminService {
     const { paginate, page, limit, sortOrder } = this.catalogListPaging(query);
     const qb = this.translatorRepo.createQueryBuilder('t');
     if (query?.search?.trim()) {
-      const term = `%${query.search.trim().toLowerCase()}%`;
-      qb.where('LOWER(t.slug) LIKE :term OR LOWER(t.name) LIKE :term', {
-        term,
+      qb.where(this.catalogSearch(['t.slug', 't.alias', 't.name']), {
+        term: query.search.trim(),
       });
     }
 
@@ -1950,6 +1970,7 @@ export class AnimeAdminService {
     const id = body.id ? String(body.id) : null;
     if (id) {
       const t = await this.translatorRepo.findOne({ where: { id } });
+      if (t && body.alias !== undefined) t.alias = this.catalogAlias(body.alias);
       if (!t) throw new NotFoundException('Translator not found');
       if (body.slug !== undefined) t.slug = String(body.slug).trim();
       if (body.name !== undefined) t.name = String(body.name).trim();
@@ -1981,6 +2002,7 @@ export class AnimeAdminService {
     if (!slug || !name)
       throw new BadRequestException('slug and name are required');
     const t = this.translatorRepo.create({
+      alias: this.catalogAlias(body.alias),
       slug,
       name,
       avatarUrl: (body.avatar_url as string) ?? null,
