@@ -3,6 +3,7 @@ import {
   parseAiringTimeHhmm,
   parseIsoDateYmd,
   resolveEpisode1UnixSec,
+  resolveShioriAiringPlan,
   resolveShioriNextAiring,
 } from './shiori-next-airing.util';
 
@@ -310,5 +311,27 @@ describe('resolveShioriNextAiring', () => {
       SAT_MORNING_TEHRAN_MS,
     );
     expect(result?.episode).toBe(6);
+  });
+});
+
+it('uses the live episode and time when the Tehran date agrees despite missing uploads', () => {
+  const input = {
+    airingStatus: 'RELEASING',
+    airingWeekday: 'جمعه',
+    airingTime: '18:00',
+    maxPublishedEpisode: 9,
+    episodesCount: 11,
+    live: { episode: 11, airingAt: 1798205400 },
+  };
+  const now = Date.UTC(2026, 11, 22);
+  expect(
+    resolveShioriAiringPlan({ ...input, nextAiringDate: '2026-12-25' }, now),
+  ).toEqual({ weekday: 'جمعه', episode: 11, airing_at: 1798205400 });
+  expect(
+    resolveShioriAiringPlan({ ...input, nextAiringDate: '2026-12-26' }, now),
+  ).toEqual({
+    weekday: 'شنبه',
+    episode: 10,
+    airing_at: Date.UTC(2026, 11, 26, 14, 30) / 1000,
   });
 });

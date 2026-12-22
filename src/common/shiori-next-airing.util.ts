@@ -264,6 +264,26 @@ export function resolveShioriAiringPlan(
     time.hour,
     time.minute,
   );
+  const live = input.live;
+  if (
+    live &&
+    live.airingAt > nowSec &&
+    Number.isInteger(live.episode) &&
+    live.episode >= uploadNext &&
+    live.episode <= total
+  ) {
+    // A matching date confirms the broadcast even when local uploads lag.
+    const parts = getTehranDateParts(live.airingAt * 1000);
+    const matchesDate =
+      parts &&
+      formatYmd(parts.year, parts.month, parts.day) === input.nextAiringDate;
+    const day =
+      (overrideAt == null || overrideAt <= nowSec || matchesDate) &&
+      persianWeekdayFromUnixSec(live.airingAt);
+    if (day)
+      return { weekday: day, episode: live.episode, airing_at: live.airingAt };
+  }
+
   if (overrideAt != null && overrideAt > nowSec) {
     const overrideWeekday = persianWeekdayFromUnixSec(overrideAt);
     if (!overrideWeekday) return null;
@@ -287,19 +307,6 @@ export function resolveShioriAiringPlan(
       airing_at: overrideAt,
       weekday: overrideWeekday,
     };
-  }
-
-  const live = input.live;
-  if (
-    live &&
-    live.airingAt > nowSec &&
-    Number.isInteger(live.episode) &&
-    live.episode >= uploadNext &&
-    live.episode <= total
-  ) {
-    const day = persianWeekdayFromUnixSec(live.airingAt);
-    if (day)
-      return { weekday: day, episode: live.episode, airing_at: live.airingAt };
   }
 
   let episode: number;
