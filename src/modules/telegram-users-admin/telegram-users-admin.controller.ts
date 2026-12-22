@@ -15,6 +15,7 @@ import { PortalAuthGuard } from '../portal-auth/portal-auth.guard';
 import { PortalFullAdminGuard } from '../portal-auth/portal-full-admin.guard';
 import {
   BanTelegramUserDto,
+  ConfirmGrantDto,
   ListAdminAuditEventsQueryDto,
   ListTelegramUsersQueryDto,
   UpdateTelegramUserAdminDto,
@@ -49,6 +50,15 @@ export class TelegramUsersAdminController {
   async export(@Query() query: ListTelegramUsersQueryDto) {
     const csv = await this.adminService.exportCsv(query);
     return { csv };
+  }
+
+  @Post(':id/confirm-grant')
+  confirmGrant(
+    @Param('id') id: string,
+    @Body() body: ConfirmGrantDto,
+    @Req() req: PortalRequest,
+  ) {
+    return this.adminService.confirmGrant(id, body, req.portalTelegramUserId);
   }
 
   @Get('audit-events')

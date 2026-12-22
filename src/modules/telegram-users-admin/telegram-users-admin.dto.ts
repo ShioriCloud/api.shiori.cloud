@@ -1,6 +1,8 @@
 import { Transform } from 'class-transformer';
 import {
   IsBoolean,
+  IsUUID,
+  Matches,
   IsIn,
   IsInt,
   IsOptional,
@@ -104,7 +106,28 @@ const AUDIT_ACTIONS = [
   'grant_subscription',
 ] as const;
 
+export class ConfirmGrantDto {
+  @IsUUID('4')
+  request_id: string;
+
+  @IsIn(['tokens', 'days'])
+  kind: 'tokens' | 'days';
+
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
+  amount: number;
+
+  @IsString()
+  @MaxLength(40)
+  expected: string;
+}
+
 export class ListAdminAuditEventsQueryDto {
+  @IsOptional()
+  @Matches(/^-?\d{1,19}$/)
+  target?: string;
+
   @IsOptional()
   @Transform(({ value }) => Number.parseInt(String(value ?? '1'), 10))
   @IsInt()

@@ -1,3 +1,4 @@
+import { extendSubscriptionExpiry } from '../subscriptions/subscription.util';
 import {
   BadRequestException,
   ConflictException,
@@ -28,6 +29,7 @@ import {
 import type { AdminAuditAction } from '../../entities/admin-audit-event.entity';
 import {
   BanTelegramUserDto,
+  ConfirmGrantDto,
   ListAdminAuditEventsQueryDto,
   ListTelegramUsersQueryDto,
   UpdateTelegramUserAdminDto,
@@ -310,6 +312,85 @@ export class TelegramUsersAdminService {
     );
   }
 
+  async confirmGrant(id: string, input: ConfirmGrantDto, actor?: string) {
+    if (!actor || !/^-?[1-9]\d{0,18}$/.test(id)) {
+      throw new BadRequestException('Invalid grant identity');
+    }
+    const { kind, amount, expected, request_id: requestId } = input;
+    const action = kind === 'tokens' ? 'grant_tokens' : 'grant_subscription';
+    return this.usersRepo.manager.transaction(async (manager) => {
+      const user = await manager.findOne(TelegramUser, {
+        where: { telegramUserId: id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!user) throw new NotFoundException('User not found');
+
+      // The audit primary key doubles as a durable receipt for this confirmation.
+      const prior = await manager.findOneBy(AdminAuditEvent, { id: requestId });
+      if (prior) {
+        if (
+          prior.actorTelegramUserId !== actor ||
+          prior.targetTelegramUserId !== id ||
+          prior.action !== action ||
+          prior.meta?.[kind] !== amount ||
+          prior.meta?.expected !== expected
+        ) {
+          throw new ConflictException('Grant request mismatch');
+        }
+        return { result: prior.meta.result, replayed: true };
+      }
+
+      const balance = user.downloadTokenBalance;
+      const expiry = user.subscriptionExpiresAt;
+      const current =
+        kind === 'tokens' ? String(balance) : (expiry?.toISOString() ?? '');
+      if (current !== expected) {
+        throw new ConflictException(
+          'اطلاعات کاربر تغییر کرده است. صفحه را تازه کنید.',
+        );
+      }
+
+      let result: string;
+      if (kind === 'tokens') {
+        const next = balance + amount;
+        if (next > 2147483647)
+          throw new BadRequestException('Balance overflow');
+        await manager.update(
+          TelegramUser,
+          { telegramUserId: id },
+          { downloadTokenBalance: next },
+        );
+        await manager.insert(DownloadTokenLedger, {
+          telegramUserId: id,
+          delta: amount,
+          balanceAfter: next,
+          reason: 'admin_grant',
+          refType: 'admin_grant',
+          refId: requestId,
+        });
+        result = String(next);
+      } else {
+        const next = extendSubscriptionExpiry(expiry, amount);
+        if (!Number.isFinite(next.getTime()))
+          throw new BadRequestException('Invalid expiry');
+        await manager.update(
+          TelegramUser,
+          { telegramUserId: id },
+          { subscriptionExpiresAt: next },
+        );
+        result = next.toISOString();
+      }
+      await manager.insert(AdminAuditEvent, {
+        id: requestId,
+        action,
+        actorTelegramUserId: actor,
+        targetTelegramUserId: id,
+        meta: { [kind]: amount, expected, result },
+      });
+      return { result, replayed: false };
+    });
+  }
+
   async listAuditEvents(query: ListAdminAuditEventsQueryDto): Promise<{
     items: Array<{
       id: string;
@@ -338,6 +419,11 @@ export class TelegramUsersAdminService {
         .createQueryBuilder('a')
         .orderBy('a.createdAt', 'DESC');
 
+      if (query.target) {
+        qb.andWhere('a.targetTelegramUserId = :target', {
+          target: query.target,
+        });
+      }
       if (action) {
         qb.andWhere('a.action = :action', { action });
       }
