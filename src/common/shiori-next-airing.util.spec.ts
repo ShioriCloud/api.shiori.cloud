@@ -145,7 +145,6 @@ describe('resolveShioriNextAiring', () => {
         airingTime: '22:00',
         startDate: '2026-09-12',
         episodesCount: 12,
-        maxPublishedEpisode: 0,
       },
       beforePremiere,
     );
@@ -166,7 +165,6 @@ describe('resolveShioriNextAiring', () => {
         airingTime: '22:00',
         startDate: '2026-09-12',
         episodesCount: 12,
-        maxPublishedEpisode: 2, // uploads lag behind — calendar still wins
       },
       fourWeeksLaterMorning,
     );
@@ -177,8 +175,7 @@ describe('resolveShioriNextAiring', () => {
     });
   });
 
-  it('floors next episode at max published + 1 when calendar is behind', () => {
-    // Only one week after premiere → calendar says ep 2, but ep 4 is already up.
+  it('uses the second calendar slot one week after premiere', () => {
     const oneWeekLaterMorning = Date.UTC(2026, 8, 19, 6, 30);
     const result = resolveShioriNextAiring(
       {
@@ -187,11 +184,10 @@ describe('resolveShioriNextAiring', () => {
         airingTime: '22:00',
         startDate: '2026-09-12',
         episodesCount: 12,
-        maxPublishedEpisode: 4,
       },
       oneWeekLaterMorning,
     );
-    expect(result?.episode).toBe(5);
+    expect(result?.episode).toBe(2);
   });
 
   it('shows episode 1 before the premiere slot', () => {
@@ -289,7 +285,6 @@ describe('resolveShioriNextAiring', () => {
         startDate: '2026-09-12',
         nextAiringDate: '2026-09-26',
         episodesCount: 12,
-        maxPublishedEpisode: 1,
       },
       sundayAfterEp2,
     );
@@ -299,18 +294,17 @@ describe('resolveShioriNextAiring', () => {
     );
   });
 
-  it('falls back to upload-based episode when start_date is missing', () => {
+  it('omits an unknown broadcast without start_date or live data', () => {
     const result = resolveShioriNextAiring(
       {
         airingStatus: 'RELEASING',
         airingWeekday: 'شنبه',
         airingTime: '22:00',
-        maxPublishedEpisode: 5,
         episodesCount: 12,
       },
       SAT_MORNING_TEHRAN_MS,
     );
-    expect(result?.episode).toBe(6);
+    expect(result).toBeNull();
   });
 });
 
@@ -319,7 +313,6 @@ it('uses the live episode and time when the Tehran date agrees despite missing u
     airingStatus: 'RELEASING',
     airingWeekday: 'جمعه',
     airingTime: '18:00',
-    maxPublishedEpisode: 9,
     episodesCount: 11,
     live: { episode: 11, airingAt: 1798205400 },
   };
@@ -331,7 +324,43 @@ it('uses the live episode and time when the Tehran date agrees despite missing u
     resolveShioriAiringPlan({ ...input, nextAiringDate: '2026-12-26' }, now),
   ).toEqual({
     weekday: 'شنبه',
-    episode: 10,
+    episode: 11,
     airing_at: Date.UTC(2026, 11, 26, 14, 30) / 1000,
   });
 });
+
+it.each([0, 1, 9, 11, 12])(
+  'ignores legacy upload count %i for live, delayed and offline schedules',
+  (maxPublishedEpisode) => {
+    const now = Date.UTC(2026, 11, 22);
+    const local = {
+      maxPublishedEpisode,
+      airingStatus: 'RELEASING',
+      airingWeekday: 'جمعه',
+      airingTime: '17:00',
+      startDate: '2026-10-16',
+      episodesCount: 11,
+    };
+    const live = { episode: 11, airingAt: 1798205400 };
+    const expected = { weekday: 'جمعه', episode: 11, airing_at: live.airingAt };
+    expect(resolveShioriAiringPlan(local, now)).toEqual(expected);
+    expect(resolveShioriAiringPlan({ ...local, live }, now)).toEqual(expected);
+    expect(
+      resolveShioriAiringPlan(
+        { ...local, live, nextAiringDate: '2026-12-26' },
+        now,
+      ),
+    ).toEqual({
+      weekday: 'شنبه',
+      episode: 11,
+      airing_at: live.airingAt + 86400,
+    });
+    expect(
+      resolveShioriAiringPlan({ ...local, nextAiringDate: '2026-12-26' }, now),
+    ).toEqual({
+      weekday: 'شنبه',
+      episode: 10,
+      airing_at: live.airingAt + 86400,
+    });
+  },
+);

@@ -684,14 +684,6 @@ export class AnimeCatalogService {
       this.getAverageEpisodeSizeBytes(episodes),
     ]);
 
-    let maxPublishedEpisode: number | null = null;
-    for (const episode of episodes) {
-      const n = Number(episode.episodeNumber);
-      if (Number.isFinite(n) && n > (maxPublishedEpisode ?? 0)) {
-        maxPublishedEpisode = n;
-      }
-    }
-
     return {
       ...this.toCard(anime, genreMap.get(id) ?? []),
       shioriScore: this.num(anime.shioriScore),
@@ -701,7 +693,6 @@ export class AnimeCatalogService {
         airingTime: anime.airingTime,
         nextAiringDate: anime.nextAiringDate,
         startDate: anime.startDate,
-        maxPublishedEpisode,
         episodesCount: anime.episodesCount,
       }),
       average_episode_size_bytes: averageEpisodeSizeBytes,
@@ -896,25 +887,6 @@ export class AnimeCatalogService {
     const ids = rows.map((row) => row.id);
     const genreMap = await this.loadGenresForAnimeIds(ids);
 
-    // Calendar progression when start_date is set; max episode floors "next"
-    // and remains the full fallback for titles without start_date.
-    const episodeMaxRows = await this.episodeRepo
-      .createQueryBuilder('ep')
-      .select('ep.anime_id', 'animeId')
-      .addSelect('MAX(ep.episode_number)', 'maxEpisode')
-      .where('ep.anime_id IN (:...ids)', { ids })
-      .groupBy('ep.anime_id')
-      .getRawMany<{
-        animeId: string;
-        maxEpisode: string | null;
-      }>();
-
-    const maxByAnime = new Map<string, number>();
-    for (const row of episodeMaxRows) {
-      const n = Number(row.maxEpisode);
-      if (Number.isFinite(n) && n > 0) maxByAnime.set(String(row.animeId), n);
-    }
-
     const schedule = { ...emptySchedule };
     const live = await this.catalogAirings(
       rows.map((row) => Number(row.anilistId)).filter((id) => id > 0),
@@ -923,7 +895,6 @@ export class AnimeCatalogService {
 
     for (const anime of rows) {
       if (!isShioriWeeklyScheduleFormat(anime.format)) continue;
-      const maxEp = maxByAnime.get(anime.id);
       const plan = resolveShioriAiringPlan({
         live: live.get(Number(anime.anilistId)),
         airingStatus: anime.airingStatus,
@@ -931,7 +902,6 @@ export class AnimeCatalogService {
         airingTime: anime.airingTime,
         nextAiringDate: anime.nextAiringDate,
         startDate: anime.startDate,
-        maxPublishedEpisode: maxEp ?? null,
         episodesCount: anime.episodesCount,
       });
       if (!plan || !weekdaySet.has(plan.weekday) || !schedule[plan.weekday]) {

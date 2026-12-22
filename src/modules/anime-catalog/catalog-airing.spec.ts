@@ -20,33 +20,31 @@ it('uses Tehran live slots, honors delayed finales over cached data and falls ba
     orderBy: jest.fn().mockReturnThis(),
     addOrderBy: jest.fn().mockReturnThis(),
     getMany: async () => [anime],
-    select: jest.fn().mockReturnThis(),
-    addSelect: jest.fn().mockReturnThis(),
-    groupBy: jest.fn().mockReturnThis(),
-    getRawMany: async () => [{ animeId: 'a', maxEpisode: '1' }],
   };
   const repo = { createQueryBuilder: () => qb };
   const service: AnimeCatalogService = Object.assign(
     Object.create(AnimeCatalogService.prototype),
     {
       animeRepo: repo,
-      episodeRepo: repo,
+      episodeRepo: {
+        createQueryBuilder: () => {
+          throw new Error('Schedule must not query uploads');
+        },
+      },
       loadGenresForAnimeIds: async () => new Map(),
       logger: { warn: jest.fn() },
     },
   );
   const airingAt = Date.parse('2026-09-20T21:00Z') / 1000;
-  const network = jest
-    .spyOn(global, 'fetch')
-    .mockResolvedValue(
-      Response.json({
-        data: {
-          Page: {
-            media: [{ id: 42, nextAiringEpisode: { episode: 2, airingAt } }],
-          },
+  const network = jest.spyOn(global, 'fetch').mockResolvedValue(
+    Response.json({
+      data: {
+        Page: {
+          media: [{ id: 42, nextAiringEpisode: { episode: 2, airingAt } }],
         },
-      }),
-    );
+      },
+    }),
+  );
   const read = async () => (await service.listShioriAiringSchedule()).schedule;
   try {
     expect((await read())['دوشنبه'][0]).toMatchObject({
