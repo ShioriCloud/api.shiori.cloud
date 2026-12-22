@@ -221,6 +221,7 @@ export function resolveShioriAiringPlan(
     airingStatus?: string | null;
     airingWeekday?: string | null;
     airingTime?: string | null;
+    live?: { airingAt: number; episode: number } | null;
     nextAiringDate?: string | null;
     /** Series premiere date (YYYY-MM-DD, Tehran calendar day). */
     startDate?: string | Date | null;
@@ -257,6 +258,49 @@ export function resolveShioriAiringPlan(
     time.hour,
     time.minute,
   );
+
+  const overrideAt = tehranDateHhmmToUnixSec(
+    input.nextAiringDate,
+    time.hour,
+    time.minute,
+  );
+  if (overrideAt != null && overrideAt > nowSec) {
+    const overrideWeekday = persianWeekdayFromUnixSec(overrideAt);
+    if (!overrideWeekday) return null;
+
+    // Manual date = "this delayed episode still". Prefer the next unpublished
+    // number; if nothing is uploaded yet, keep the last due calendar episode
+    // (the one whose original slot already passed) instead of jumping ahead.
+    let overrideEpisode = uploadNext;
+    if (ep1At != null && published <= 0) {
+      let lastDue = 0;
+      for (let n = 1; n <= total; n++) {
+        if (slotUnixSec(ep1At, n) <= nowSec) lastDue = n;
+        else break;
+      }
+      if (lastDue > 0) overrideEpisode = lastDue;
+    }
+    if (overrideEpisode > total) return null;
+
+    return {
+      episode: overrideEpisode,
+      airing_at: overrideAt,
+      weekday: overrideWeekday,
+    };
+  }
+
+  const live = input.live;
+  if (
+    live &&
+    live.airingAt > nowSec &&
+    Number.isInteger(live.episode) &&
+    live.episode >= uploadNext &&
+    live.episode <= total
+  ) {
+    const day = persianWeekdayFromUnixSec(live.airingAt);
+    if (day)
+      return { weekday: day, episode: live.episode, airing_at: live.airingAt };
+  }
 
   let episode: number;
   let airingAt: number;
@@ -299,36 +343,6 @@ export function resolveShioriAiringPlan(
     );
     if (nextAt == null || nextAt <= 0) return null;
     airingAt = nextAt;
-  }
-
-  const overrideAt = tehranDateHhmmToUnixSec(
-    input.nextAiringDate,
-    time.hour,
-    time.minute,
-  );
-  if (overrideAt != null && overrideAt > nowSec) {
-    const overrideWeekday = persianWeekdayFromUnixSec(overrideAt);
-    if (!overrideWeekday) return null;
-
-    // Manual date = "this delayed episode still". Prefer the next unpublished
-    // number; if nothing is uploaded yet, keep the last due calendar episode
-    // (the one whose original slot already passed) instead of jumping ahead.
-    let overrideEpisode = uploadNext > 1 ? uploadNext : episode;
-    if (ep1At != null && published <= 0) {
-      let lastDue = 0;
-      for (let n = 1; n <= total; n++) {
-        if (slotUnixSec(ep1At, n) <= nowSec) lastDue = n;
-        else break;
-      }
-      if (lastDue > 0) overrideEpisode = lastDue;
-    }
-    if (overrideEpisode > total) return null;
-
-    return {
-      episode: overrideEpisode,
-      airing_at: overrideAt,
-      weekday: overrideWeekday,
-    };
   }
 
   return {

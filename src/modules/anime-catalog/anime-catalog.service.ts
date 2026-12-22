@@ -868,7 +868,7 @@ export class AnimeCatalogService {
   /**
    * Catalog-only weekly schedule: RELEASING and upcoming (NOT_YET_RELEASED)
    * titles with airing_weekday set. Episodic formats only (TV / ONA / donghua /
-   * OVA / specials). Movies stay out. Independent of AniList availability.
+   * OVA / specials). Movies stay out. Local slots remain available on AniList failures.
    */
   async listShioriAiringSchedule() {
     const emptySchedule = this.buildEmptyAiringSchedule();
@@ -916,12 +916,16 @@ export class AnimeCatalogService {
     }
 
     const schedule = { ...emptySchedule };
+    const live = await this.catalogAirings(
+      rows.map((row) => Number(row.anilistId)).filter((id) => id > 0),
+    );
     const weekdaySet = new Set<string>(SHIORI_WEEKDAYS);
 
     for (const anime of rows) {
       if (!isShioriWeeklyScheduleFormat(anime.format)) continue;
       const maxEp = maxByAnime.get(anime.id);
       const plan = resolveShioriAiringPlan({
+        live: live.get(Number(anime.anilistId)),
         airingStatus: anime.airingStatus,
         airingWeekday: anime.airingWeekday,
         airingTime: anime.airingTime,
@@ -934,8 +938,12 @@ export class AnimeCatalogService {
         continue;
       }
 
-      const timeRaw = String(anime.airingTime ?? '').trim();
-      const displayTime = timeRaw ? this.formatAiringTimeFa(timeRaw) : '';
+      const displayTime = new Intl.DateTimeFormat('fa-IR', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+        timeZone: 'Asia/Tehran',
+      }).format(new Date(plan.airing_at * 1000));
 
       schedule[plan.weekday].push({
         id:
@@ -964,20 +972,53 @@ export class AnimeCatalogService {
     return { schedule, currentSeason, currentYear };
   }
 
-  private formatAiringTimeFa(hhmm: string): string {
-    const match = String(hhmm)
-      .trim()
-      .match(/^(\d{1,2}):(\d{2})$/);
-    if (!match) return hhmm;
-    const hour = Number(match[1]);
-    const minute = Number(match[2]);
-    if (!Number.isFinite(hour) || !Number.isFinite(minute)) return hhmm;
-    const persianDigits = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
-    const toFa = (n: number, width = 2) =>
-      String(n)
-        .padStart(width, '0')
-        .replace(/[0-9]/g, (d) => persianDigits[Number(d)] ?? d);
-    return `${toFa(hour)}:${toFa(minute)}`;
+  private catalogCache?: {
+    key: string;
+    until: number;
+    result: Promise<Map<number, { episode: number; airingAt: number }>>;
+  };
+
+  private catalogAirings(ids: number[]) {
+    const unique = [...new Set(ids)].sort((a, b) => a - b);
+    const key = unique.join(',');
+    if (this.catalogCache?.key === key && this.catalogCache.until > Date.now())
+      return this.catalogCache.result;
+    const result = this.fetchCatalogAirings(unique);
+    this.catalogCache = { key, result, until: Date.now() + 60_000 };
+    return result;
+  }
+
+  private async fetchCatalogAirings(ids: number[]) {
+    const entries = new Map<number, { episode: number; airingAt: number }>();
+    const signal = AbortSignal.timeout(3500);
+    try {
+      for (let i = 0; i < ids.length; i += 50) {
+        const batch = ids.slice(i, i + 50);
+        const res = await fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query:
+              'query ($ids: [Int]) { Page(perPage: 50) { media(type: ANIME, id_in: $ids) { id nextAiringEpisode { airingAt episode } airingSchedule(notYetAired: true, perPage: 1) { nodes { airingAt episode } } } } }',
+            variables: { ids: batch },
+          }),
+        });
+        if (!res.ok) break;
+        const json = await res.json();
+        for (const media of json?.data?.Page?.media ?? []) {
+          const next = this.resolveUpcomingAiring(
+            media,
+            Math.floor(Date.now() / 1000) + 1,
+            0,
+          );
+          if (batch.includes(media.id) && next) entries.set(media.id, next);
+        }
+      }
+    } catch {
+      this.logger.warn('AniList schedule unavailable, using local slots');
+    }
+    return entries;
   }
 
   private stableNumericId(uuid: string): number {
