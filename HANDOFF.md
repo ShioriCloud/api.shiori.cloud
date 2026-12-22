@@ -1,4 +1,4 @@
-۲۰۲۶-۱۲-۲۲ c853501 | scope=shiori دستی آینده > AniList (۶۰ث) > محلی. ۲۲ تست ساختگی پاس. بدون انتشار و تست زنده. بعد بررسی قسمت و تاریخ Psyren و A Certain Dark Item.
+۲۰۲۶-۱۲-۲۲ a05d5dd | scope=shiori دستی > AniList > محلی، ۲۲ تست قبلی. خواندن زنده هر دو رابط از API عمومی: هر دو غایب، تا ۹. AniList Psyren ۱۰ و Dark Item ۱۱. بعد بررسی دستی و تست پس از انتشار؛ UI تأیید نشده.
 # تحویل api.shiori.cloud
 
 گزارش قبلی docs/history/HANDOFF-2026-12-22-before-airing-c853501.md؛ بازگشت به چت UX برای P2 پیام شروع، نشان‌ها و اسپانسر.
