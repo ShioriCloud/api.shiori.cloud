@@ -1,6 +1,6 @@
 import { AnimeCatalogService } from './anime-catalog.service';
 
-it('uses Tehran live slots, honors delayed finales over cached data and falls back offline', async () => {
+it('uses Tehran live slots, ignores stored manual dates and falls back offline', async () => {
   jest.useFakeTimers().setSystemTime(new Date('2026-09-20T06:30Z'));
   const anime = {
     id: 'a',
@@ -74,15 +74,15 @@ it('uses Tehran live slots, honors delayed finales over cached data and falls ba
     });
     await checkDetail('دوشنبه');
     anime.nextAiringDate = '2026-09-26';
-    expect((await read())['شنبه'][0]).toMatchObject({
+    expect((await read())['دوشنبه'][0]).toMatchObject({
       episode: '2',
-      airing_at: Date.parse('2026-09-26T18:30Z') / 1000,
+      airing_at: airingAt,
     });
-    await checkDetail('شنبه');
+    await checkDetail('دوشنبه');
     expect(network).toHaveBeenCalledTimes(1);
     jest.advanceTimersByTime(61000);
     network.mockRejectedValue(new Error('offline'));
-    anime.nextAiringDate = null;
+    anime.nextAiringDate = '2026-10-13';
     anime.episodesCount = 12;
     expect((await read())['شنبه'][0]).toMatchObject({ episode: '3' });
     await checkDetail('شنبه');

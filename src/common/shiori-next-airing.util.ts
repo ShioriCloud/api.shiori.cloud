@@ -214,7 +214,6 @@ export function resolveShioriAiringPlan(
     airingWeekday?: string | null;
     airingTime?: string | null;
     live?: { airingAt: number; episode: number } | null;
-    nextAiringDate?: string | null;
     /** Series premiere date (YYYY-MM-DD, Tehran calendar day). */
     startDate?: string | Date | null;
     /** Catalog total; defaults to 12 when empty. */
@@ -244,51 +243,16 @@ export function resolveShioriAiringPlan(
     time.minute,
   );
 
-  const overrideAt = tehranDateHhmmToUnixSec(
-    input.nextAiringDate,
-    time.hour,
-    time.minute,
-  );
   const live = input.live;
-  const manual = overrideAt != null && overrideAt > nowSec;
   if (
     live &&
     live.airingAt > nowSec &&
     Number.isInteger(live.episode) &&
     live.episode > 0
   ) {
-    // A manual date can move the broadcast without changing its number.
-    const parts = getTehranDateParts(live.airingAt * 1000);
-    const matchesDate =
-      parts &&
-      formatYmd(parts.year, parts.month, parts.day) === input.nextAiringDate;
-    const at = manual && !matchesDate ? overrideAt : live.airingAt;
-    const day = persianWeekdayFromUnixSec(at);
-    if (day) return { weekday: day, episode: live.episode, airing_at: at };
-  }
-
-  if (overrideAt != null && overrideAt > nowSec) {
-    const overrideWeekday = persianWeekdayFromUnixSec(overrideAt);
-    if (!overrideWeekday) return null;
-
-    // Offline, a delay pins the most recent scheduled broadcast.
-    if (ep1At == null && status !== 'NOT_YET_RELEASED') return null;
-    let overrideEpisode = 1;
-    if (ep1At != null) {
-      let lastDue = 0;
-      for (let n = 1; n <= total; n++) {
-        if (slotUnixSec(ep1At, n) <= nowSec) lastDue = n;
-        else break;
-      }
-      if (lastDue > 0) overrideEpisode = lastDue;
-    }
-    if (overrideEpisode > total) return null;
-
-    return {
-      episode: overrideEpisode,
-      airing_at: overrideAt,
-      weekday: overrideWeekday,
-    };
+    const day = persianWeekdayFromUnixSec(live.airingAt);
+    if (day)
+      return { weekday: day, episode: live.episode, airing_at: live.airingAt };
   }
 
   if (ep1At != null) {

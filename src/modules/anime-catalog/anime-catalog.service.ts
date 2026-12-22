@@ -936,7 +936,6 @@ export class AnimeCatalogService {
       airingStatus: anime.airingStatus,
       airingWeekday: anime.airingWeekday,
       airingTime: anime.airingTime,
-      nextAiringDate: anime.nextAiringDate,
       startDate: anime.startDate,
       episodesCount: anime.episodesCount,
     });

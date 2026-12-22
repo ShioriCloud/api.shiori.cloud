@@ -125,7 +125,6 @@ function airing(media: Media) {
   const p = Object.fromEntries(parts.map((x) => [x.type, x.value]));
   const day = [p.year, p.month, p.day].join('-');
   return {
-    next_airing_date: day,
     airing_time: p.hour + ':' + p.minute,
     airing_weekday: SHIORI_WEEKDAYS[(new Date(day).getUTCDay() + 1) % 7],
   };
@@ -305,7 +304,6 @@ export async function previewAniListAnime(input: unknown, db: Catalog) {
         date(m.endDate),
         last && last.episode === m.episodes ? last.airingAt : undefined,
       ),
-      next_airing_date: slot?.next_airing_date ?? null,
       airing_weekday: slot?.airing_weekday ?? null,
       airing_time: slot?.airing_time ?? null,
       average_score:
