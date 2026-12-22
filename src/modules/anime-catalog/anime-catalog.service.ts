@@ -10,7 +10,6 @@ import { normalizeSlug } from '../../common/slug.util';
 import {
   SHIORI_WEEKDAYS,
   resolveShioriAiringPlan,
-  resolveShioriNextAiring,
 } from '../../common/shiori-next-airing.util';
 import {
   normalizeEpisodeVideoFileType,
@@ -97,6 +96,7 @@ export type AnimeCardDto = {
 };
 
 /** Weekly grid: episodic Shiori titles. MOVIE (and other formats) stay out. */
+type LiveSlot = { episode: number; airingAt: number };
 const SHIORI_WEEKLY_SCHEDULE_FORMATS = [
   'TV',
   'TV_SHORT',
@@ -632,6 +632,7 @@ export class AnimeCatalogService {
       translatorLinks,
       studioLinks,
       seriesMember,
+      live,
     ] = await Promise.all([
       this.loadGenresForAnimeIds([id]),
       this.episodeRepo.find({
@@ -657,8 +658,10 @@ export class AnimeCatalogService {
         where: { animeId: id },
         relations: { series: true },
       }),
+      this.catalogAirings([anime]),
     ]);
 
+    const plan = this.catalogPlan(anime, live);
     // Run series + AVG size in parallel after episodes are known (AVG needs link keys).
     const [series, averageEpisodeSizeBytes] = await Promise.all([
       (async () => {
@@ -687,14 +690,9 @@ export class AnimeCatalogService {
     return {
       ...this.toCard(anime, genreMap.get(id) ?? []),
       shioriScore: this.num(anime.shioriScore),
-      next_airing: resolveShioriNextAiring({
-        airingStatus: anime.airingStatus,
-        airingWeekday: anime.airingWeekday,
-        airingTime: anime.airingTime,
-        nextAiringDate: anime.nextAiringDate,
-        startDate: anime.startDate,
-        episodesCount: anime.episodesCount,
-      }),
+      next_airing: plan
+        ? { episode: plan.episode, airing_at: plan.airing_at }
+        : null,
       average_episode_size_bytes: averageEpisodeSizeBytes,
       episodes: episodes.map((e) => {
         const video_file_type = normalizeEpisodeVideoFileType(e.videoFileType);
@@ -888,22 +886,12 @@ export class AnimeCatalogService {
     const genreMap = await this.loadGenresForAnimeIds(ids);
 
     const schedule = { ...emptySchedule };
-    const live = await this.catalogAirings(
-      rows.map((row) => Number(row.anilistId)).filter((id) => id > 0),
-    );
+    const live = await this.catalogAirings(rows);
     const weekdaySet = new Set<string>(SHIORI_WEEKDAYS);
 
     for (const anime of rows) {
       if (!isShioriWeeklyScheduleFormat(anime.format)) continue;
-      const plan = resolveShioriAiringPlan({
-        live: live.get(Number(anime.anilistId)),
-        airingStatus: anime.airingStatus,
-        airingWeekday: anime.airingWeekday,
-        airingTime: anime.airingTime,
-        nextAiringDate: anime.nextAiringDate,
-        startDate: anime.startDate,
-        episodesCount: anime.episodesCount,
-      });
+      const plan = this.catalogPlan(anime, live);
       if (!plan || !weekdaySet.has(plan.weekday) || !schedule[plan.weekday]) {
         continue;
       }
@@ -942,20 +930,60 @@ export class AnimeCatalogService {
     return { schedule, currentSeason, currentYear };
   }
 
-  private catalogCache?: {
-    key: string;
-    until: number;
-    result: Promise<Map<number, { episode: number; airingAt: number }>>;
-  };
+  private catalogPlan(anime: Anime, live: Map<number, LiveSlot | undefined>) {
+    return resolveShioriAiringPlan({
+      live: live.get(Number(anime.anilistId)),
+      airingStatus: anime.airingStatus,
+      airingWeekday: anime.airingWeekday,
+      airingTime: anime.airingTime,
+      nextAiringDate: anime.nextAiringDate,
+      startDate: anime.startDate,
+      episodesCount: anime.episodesCount,
+    });
+  }
 
-  private catalogAirings(ids: number[]) {
-    const unique = [...new Set(ids)].sort((a, b) => a - b);
-    const key = unique.join(',');
-    if (this.catalogCache?.key === key && this.catalogCache.until > Date.now())
-      return this.catalogCache.result;
-    const result = this.fetchCatalogAirings(unique);
-    this.catalogCache = { key, result, until: Date.now() + 60_000 };
-    return result;
+  // Cache by AniList ID so detail and weekly requests share in-flight lookups,
+  // including negative results. Reapply local overrides on every read.
+  private catalogCache = new Map<
+    number,
+    { until: number; result: Promise<LiveSlot | undefined> }
+  >();
+
+  private async catalogAirings(rows: Anime[]) {
+    const ids = [
+      ...new Set(
+        rows
+          .filter((a) =>
+            ['RELEASING', 'NOT_YET_RELEASED'].includes(String(a.airingStatus)),
+          )
+          .map((a) => Number(a.anilistId))
+          .filter((id) => id > 0),
+      ),
+    ];
+    const now = Date.now();
+    for (const [id, entry] of this.catalogCache)
+      if (entry.until <= now) this.catalogCache.delete(id);
+    const missing = ids.filter((id) => !this.catalogCache.has(id));
+    if (missing.length) {
+      const batch = this.fetchCatalogAirings(missing);
+      for (const id of missing) {
+        const entry = {
+          until: now + 60_000,
+          result: batch.then((slots) => slots.get(id)),
+        };
+        this.catalogCache.set(id, entry);
+      }
+    }
+    return new Map(
+      await Promise.all(
+        ids.map(async (id) => {
+          const entry = this.catalogCache.get(id)!;
+          const slot = await entry.result;
+          if (slot) entry.until = Math.min(entry.until, slot.airingAt * 1000);
+          return [id, slot] as const;
+        }),
+      ),
+    );
   }
 
   private async fetchCatalogAirings(ids: number[]) {
