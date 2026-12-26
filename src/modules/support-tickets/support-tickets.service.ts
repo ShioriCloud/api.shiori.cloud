@@ -16,6 +16,7 @@ import { SupportTicketMessage } from '../../entities/support-ticket-message.enti
 import { TelegramUser } from '../../entities/telegram-user.entity';
 import {
   CreateSupportTicketDto,
+  CloseAnsweredDto,
   StaffReplyDto,
   ReplySupportTicketDto,
   UpdateSupportTicketStatusDto,
@@ -57,7 +58,7 @@ export type SupportTicketAdminListSummary = {
 };
 
 export type SupportTicketAdminListResult = {
-  items: SupportTicketAdminListItem[];
+  items: (SupportTicketAdminListItem & { revision: string })[];
   total: number;
   page: number;
   limit: number;
@@ -141,23 +142,29 @@ export class SupportTicketsService {
     ticketId: string,
     body: ReplySupportTicketDto,
   ): Promise<SupportTicketDetail> {
-    const ticket = await this.requireOwnedTicket(telegramUserId, ticketId);
-    if (ticket.status === 'closed') {
-      throw new ForbiddenException('این تیکت بسته شده است');
-    }
-
-    const message = this.messageRepo.create({
-      ticketId: ticket.id,
-      authorTelegramUserId: telegramUserId,
-      authorRole: 'user',
-      body: body.body.trim(),
+    await this.ticketRepo.manager.transaction(async (manager) => {
+      const ticket = await manager.findOne(SupportTicket, {
+        where: { id: ticketId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!ticket) throw new NotFoundException('تیکت پیدا نشد');
+      if (String(ticket.telegramUserId) !== String(telegramUserId)) {
+        throw new ForbiddenException('دسترسی غیرمجاز');
+      }
+      if (ticket.status === 'closed') {
+        throw new ForbiddenException('این تیکت بسته شده است');
+      }
+      await manager.insert(SupportTicketMessage, {
+        ticketId: ticket.id,
+        authorTelegramUserId: telegramUserId,
+        authorRole: 'user',
+        body: body.body.trim(),
+      });
+      await manager.update(SupportTicket, ticket.id, {
+        status: 'open',
+        updatedAt: new Date(),
+      });
     });
-    await this.messageRepo.save(message);
-
-    ticket.status = 'open';
-    ticket.updatedAt = new Date();
-    await this.ticketRepo.save(ticket);
-
     return this.getMine(telegramUserId, ticketId);
   }
 
@@ -210,10 +217,13 @@ export class SupportTicketsService {
     }
 
     const total = await qb.getCount();
-    const tickets = await qb
+    const { entities: tickets, raw } = await qb
+      .addSelect('t.xmin::text', 'ticket_revision')
+      .addOrderBy('t.id', 'ASC')
       .skip((page - 1) * limit)
       .take(limit)
-      .getMany();
+      .getRawAndEntities<{ t_id: string; ticket_revision: string }>();
+    const revisions = new Map(raw.map((r) => [r.t_id, r.ticket_revision]));
 
     const list = await this.toListItems(tickets);
     const users = await this.loadUsers(tickets.map((t) => t.telegramUserId));
@@ -225,6 +235,7 @@ export class SupportTicketsService {
         const user = users.get(String(ticket.telegramUserId));
         return {
           ...item,
+          revision: revisions.get(ticket.id)!,
           telegram_user_id: String(ticket.telegramUserId),
           user_display_name: this.displayName(user),
           user_username: user?.username ?? null,
@@ -310,6 +321,29 @@ export class SupportTicketsService {
       });
     });
     return this.getAdmin(ticketId);
+  }
+
+  async closeAnswered(id: string, expected: CloseAnsweredDto) {
+    // All reply writers lock and update the parent in the same transaction.
+    // PostgreSQL rechecks xmin after any concurrent updater releases the row.
+    const result = await this.ticketRepo
+      .createQueryBuilder()
+      .update(SupportTicket)
+      .set({ status: 'closed', updatedAt: new Date() })
+      .where('id = :id AND status = :status AND xmin::text = :revision', {
+        id,
+        status: 'answered',
+        revision: expected.revision,
+      })
+      .andWhere(
+        '(SELECT COUNT(*) FROM support_ticket_messages WHERE ticket_id = :id) = :count',
+        { count: expected.message_count },
+      )
+      .execute();
+    if (result.affected !== 1) {
+      throw new ConflictException('تیکت تغییر کرده یا دیگر پاسخ‌داده‌شده نیست');
+    }
+    return { id, status: 'closed' };
   }
 
   async updateStatusAdmin(

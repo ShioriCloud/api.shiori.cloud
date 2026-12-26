@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  Matches,
   IsUUID,
   IsIn,
   IsInt,
@@ -83,4 +84,13 @@ export class ListSupportTicketsAdminQueryDto {
   @IsString()
   @MaxLength(120)
   search?: string;
+}
+
+export class CloseAnsweredDto {
+  @Matches(/^\d{1,10}$/)
+  revision!: string;
+
+  @IsInt()
+  @Min(0)
+  message_count!: number;
 }

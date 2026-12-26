@@ -1,5 +1,7 @@
 import {
   Body,
+  ForbiddenException,
+  ParseUUIDPipe,
   Controller,
   Get,
   Param,
@@ -16,6 +18,7 @@ import {
 } from '../portal-auth/portal-auth.guard';
 import {
   ListSupportTicketsAdminQueryDto,
+  CloseAnsweredDto,
   StaffReplyDto,
   UpdateSupportTicketStatusDto,
 } from './support-tickets.dto';
@@ -63,6 +66,18 @@ export class SupportTicketsAdminController {
       id,
       body,
     );
+  }
+
+  @Patch(':id/close-answered')
+  closeAnswered(
+    @Req() req: PortalAuthedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: CloseAnsweredDto,
+  ) {
+    if (req.portalRole !== 'admin' && req.portalRole !== 'moderator') {
+      throw new ForbiddenException();
+    }
+    return this.supportTicketsService.closeAnswered(id, body);
   }
 
   @Patch(':id/status')
