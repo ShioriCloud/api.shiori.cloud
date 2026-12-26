@@ -53,6 +53,11 @@ export class ReorderBootQuotesDto {
   ordered_ids!: string[];
 }
 
+export class ReviewedBootQuoteDto {
+  @IsBoolean()
+  is_active!: boolean;
+}
+
 export class ToggleBootQuoteDto {
   @Type(() => Boolean)
   @IsBoolean()

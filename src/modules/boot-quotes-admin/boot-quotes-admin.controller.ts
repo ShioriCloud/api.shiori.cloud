@@ -8,6 +8,7 @@ import {
   Patch,
   Post,
   UseGuards,
+  Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { PortalAuthGuard } from '../portal-auth/portal-auth.guard';
@@ -15,6 +16,7 @@ import {
   CreateBootQuoteDto,
   ReorderBootQuotesDto,
   ToggleBootQuoteDto,
+  ReviewedBootQuoteDto,
   UpdateBootQuoteDto,
 } from './boot-quotes-admin.dto';
 import { BootQuotesAdminService } from './boot-quotes-admin.service';
@@ -49,6 +51,15 @@ export class BootQuotesAdminController {
   @ApiOperation({ summary: 'Reorder boot splash quotes' })
   reorderQuotes(@Body() body: ReorderBootQuotesDto) {
     return this.bootQuotesAdminService.reorderQuotes(body);
+  }
+
+  @Patch(':id/reviewed')
+  toggleReviewed(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: ReviewedBootQuoteDto,
+    @Query('version') version: string,
+  ) {
+    return this.bootQuotesAdminService.toggleReviewed(id, body.is_active, version);
   }
 
   @Patch(':id/toggle')

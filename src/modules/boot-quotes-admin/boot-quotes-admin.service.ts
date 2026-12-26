@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Injectable,
+  ConflictException,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -110,6 +111,20 @@ export class BootQuotesAdminService {
 
     await this.quoteRepo.save(rows);
     return this.listQuotes();
+  }
+
+  async toggleReviewed(id: string, active: boolean, version: string) {
+    return this.quoteRepo.manager.transaction(async (manager) => {
+      const row = await manager.findOne(BootQuote, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!row || row.updatedAt.toISOString() !== version || row.isActive === active) {
+        throw new ConflictException('پیام شروع تغییر کرده یا حذف شده است');
+      }
+      row.isActive = active;
+      return this.toAdminItem(await manager.save(row));
+    });
   }
 
   async toggleQuote(
