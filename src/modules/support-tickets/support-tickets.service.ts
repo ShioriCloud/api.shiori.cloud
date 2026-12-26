@@ -1,4 +1,6 @@
 import {
+  BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -14,6 +16,7 @@ import { SupportTicketMessage } from '../../entities/support-ticket-message.enti
 import { TelegramUser } from '../../entities/telegram-user.entity';
 import {
   CreateSupportTicketDto,
+  StaffReplyDto,
   ReplySupportTicketDto,
   UpdateSupportTicketStatusDto,
 } from './support-tickets.dto';
@@ -254,25 +257,58 @@ export class SupportTicketsService {
   async replyAdmin(
     staffTelegramUserId: string,
     ticketId: string,
-    body: ReplySupportTicketDto,
+    body: StaffReplyDto,
   ): Promise<SupportTicketAdminDetail> {
-    const ticket = await this.requireTicket(ticketId);
-    if (ticket.status === 'closed') {
-      throw new ForbiddenException('این تیکت بسته شده است');
-    }
+    const text = body.body.trim();
+    if (!text) throw new BadRequestException('متن پاسخ خالی است');
+    const id = body.request_id;
+    await this.ticketRepo.manager.transaction(async (manager) => {
+      const ticket = await manager.findOne(SupportTicket, {
+        where: { id: ticketId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!ticket) throw new NotFoundException('تیکت یافت نشد');
 
-    const message = this.messageRepo.create({
-      ticketId: ticket.id,
-      authorTelegramUserId: staffTelegramUserId,
-      authorRole: 'staff',
-      body: body.body.trim(),
+      // The message UUID doubles as the request key. A replay after closure
+      // must return the current conversation without changing its status.
+      const conflict = () =>
+        new ConflictException('شناسهٔ پاسخ قبلاً استفاده شده است');
+      if (id) {
+        const previous = await manager.findOneBy(SupportTicketMessage, { id });
+        if (previous) {
+          if (
+            previous.ticketId !== ticket.id ||
+            previous.authorRole !== 'staff' ||
+            previous.authorTelegramUserId !== staffTelegramUserId ||
+            previous.body !== text
+          ) throw conflict();
+          return;
+        }
+      }
+      if (ticket.status === 'closed') {
+        throw new ForbiddenException('این تیکت بسته شده است');
+      }
+      // Never upsert a client-supplied ID, even across different tickets.
+      const inserted = await manager
+        .createQueryBuilder()
+        .insert()
+        .into(SupportTicketMessage)
+        .values({
+          id,
+          ticketId: ticket.id,
+          authorTelegramUserId: staffTelegramUserId,
+          authorRole: 'staff',
+          body: text,
+        })
+        .orIgnore()
+        .returning('id')
+        .execute();
+      if (!inserted.raw.length) throw conflict();
+      await manager.update(SupportTicket, ticket.id, {
+        status: 'answered',
+        updatedAt: new Date(),
+      });
     });
-    await this.messageRepo.save(message);
-
-    ticket.status = 'answered';
-    ticket.updatedAt = new Date();
-    await this.ticketRepo.save(ticket);
-
     return this.getAdmin(ticketId);
   }
 

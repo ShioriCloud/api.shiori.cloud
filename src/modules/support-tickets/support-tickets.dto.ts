@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  IsUUID,
   IsIn,
   IsInt,
   IsOptional,
@@ -41,6 +42,13 @@ export class ReplySupportTicketDto {
   @MinLength(1)
   @MaxLength(4000)
   body!: string;
+}
+
+export class StaffReplyDto extends ReplySupportTicketDto {
+  // Older dashboard versions do not supply a request ID.
+  @IsOptional()
+  @IsUUID('4')
+  request_id?: string;
 }
 
 export class UpdateSupportTicketStatusDto {

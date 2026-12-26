@@ -16,7 +16,7 @@ import {
 } from '../portal-auth/portal-auth.guard';
 import {
   ListSupportTicketsAdminQueryDto,
-  ReplySupportTicketDto,
+  StaffReplyDto,
   UpdateSupportTicketStatusDto,
 } from './support-tickets.dto';
 import { SupportTicketsService } from './support-tickets.service';
@@ -56,7 +56,7 @@ export class SupportTicketsAdminController {
   reply(
     @Req() req: PortalAuthedRequest,
     @Param('id') id: string,
-    @Body() body: ReplySupportTicketDto,
+    @Body() body: StaffReplyDto,
   ) {
     return this.supportTicketsService.replyAdmin(
       String(req.portalTelegramUserId),
