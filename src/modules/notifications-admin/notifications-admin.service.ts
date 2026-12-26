@@ -106,46 +106,54 @@ export class NotificationsAdminService {
     private readonly config: ConfigService,
   ) {}
 
-  async listCampaigns(query: ListNotificationCampaignsQueryDto): Promise<{
-    items: NotificationCampaignRow[];
-    has_more: boolean;
-    next_before: string | null;
-  }> {
-    const limit = query.limit && query.limit > 0 ? query.limit : 50;
-
-    const qb = this.campaignsRepo
-      .createQueryBuilder('c')
-      .leftJoinAndSelect('c.anime', 'anime')
-      .orderBy('c.createdAt', 'DESC')
-      .take(limit + 1);
-
-    if (query.before) {
-      qb.where('c.createdAt < :before', { before: query.before });
+  async listCampaigns(query: ListNotificationCampaignsQueryDto) {
+    const { from, to, before, beforeId, kind, limit = 50 } = query;
+    if (from && to && from > to) {
+      throw new BadRequestException('تاریخ شروع باید پیش از پایان یا برابر آن باشد.');
     }
+    if (beforeId && !before) throw new BadRequestException('Missing before');
 
-    const campaigns = await qb.getMany();
-    const hasMore = campaigns.length > limit;
-    if (hasMore) campaigns.pop();
+    // One snapshot for the full summary and page, even past the final row.
+    // Keep PostgreSQL microseconds in the cursor and break timestamp ties by UUID.
+    const [result] = await this.dataSource.query<{
+      total: number;
+      recipient_count: number;
+      telegram_sent_count: number;
+      items: NotificationCampaignRow[];
+    }[]>(`
+      WITH matches AS NOT MATERIALIZED (
+        SELECT c.id, coalesce(c.kind, 'new_episode') AS kind, c.anime_id,
+          a.title AS anime_title, c.episode_number, c.title, c.message,
+          c.recipient_count, c.telegram_sent_count, c.created_at
+        FROM notification_campaigns c LEFT JOIN anime a ON a.id = c.anime_id
+        WHERE ($1::text IS NULL OR coalesce(c.kind, 'new_episode') = $1)
+          AND ($2::date IS NULL OR c.created_at >= ($2::date::timestamp AT TIME ZONE 'Asia/Tehran'))
+          AND ($3::date IS NULL OR c.created_at < (($3::date + 1)::timestamp AT TIME ZONE 'Asia/Tehran'))
+          AND ($4::text IS NULL OR strpos(
+            translate(lower(concat(c.title, ' ', c.message, ' ', a.title, ' ',
+              trim_scale(c.episode_number))), 'يك۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', 'یک01234567890123456789'),
+            translate(lower($4), 'يك۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', 'یک01234567890123456789')
+          ) > 0)
+      ), page AS (
+        SELECT * FROM matches
+        WHERE $5::timestamptz IS NULL OR (created_at, id) < ($5, $6::uuid)
+        ORDER BY created_at DESC, id DESC LIMIT $7
+      )
+      SELECT count(*)::float8 AS total,
+        coalesce(sum(recipient_count), 0)::float8 AS recipient_count,
+        coalesce(sum(telegram_sent_count), 0)::float8 AS telegram_sent_count,
+        (SELECT coalesce(json_agg(page ORDER BY created_at DESC, id DESC), '[]') FROM page) AS items
+      FROM matches
+    `, [kind, from, to, query.search?.trim() || null, before, beforeId, limit + 1]);
 
-    const items = campaigns.map((campaign) => ({
-      id: campaign.id,
-      kind: campaign.kind ?? 'new_episode',
-      anime_id: campaign.animeId,
-      anime_title: campaign.anime?.title ?? null,
-      episode_number: campaign.episodeNumber,
-      title: campaign.title,
-      message: campaign.message,
-      recipient_count: campaign.recipientCount ?? 0,
-      telegram_sent_count: campaign.telegramSentCount ?? 0,
-      created_at: campaign.createdAt?.toISOString?.() ?? '',
-    }));
-
+    const hasMore = result.items.length > limit;
+    if (hasMore) result.items.pop();
+    const last = hasMore ? result.items[limit - 1] : null;
     return {
-      items,
+      ...result,
       has_more: hasMore,
-      next_before: hasMore
-        ? (campaigns[campaigns.length - 1].createdAt?.toISOString?.() ?? null)
-        : null,
+      next_before: last?.created_at ?? null,
+      next_before_id: last?.id ?? null,
     };
   }
 

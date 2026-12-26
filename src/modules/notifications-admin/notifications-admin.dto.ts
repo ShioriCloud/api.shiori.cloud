@@ -1,6 +1,9 @@
 import { Transform } from 'class-transformer';
 import {
   IsIn,
+  IsISO8601,
+  Matches,
+  MaxLength,
   IsBoolean,
   IsInt,
   IsNumber,
@@ -20,8 +23,31 @@ export class ListNotificationCampaignsQueryDto {
   limit?: number;
 
   @IsOptional()
-  @IsString()
+  @IsISO8601({ strict: true })
   before?: string;
+
+  @IsOptional()
+  @IsUUID()
+  beforeId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  search?: string;
+
+  @IsOptional()
+  @IsIn(['broadcast', 'new_episode'])
+  kind?: string;
+
+  @IsOptional()
+  @Matches(/^(?!0000)\d{4}-\d{2}-\d{2}$/)
+  @IsISO8601({ strict: true })
+  from?: string;
+
+  @IsOptional()
+  @Matches(/^(?!0000)\d{4}-\d{2}-\d{2}$/)
+  @IsISO8601({ strict: true })
+  to?: string;
 }
 
 export class SendBroadcastDto {
