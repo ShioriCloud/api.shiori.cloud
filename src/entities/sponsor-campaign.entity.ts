@@ -29,6 +29,12 @@ export class SponsorCampaign {
   @Column({ type: 'boolean', name: 'is_active', default: true })
   isActive: boolean;
 
+  @Column({ type: 'date', name: 'starts_on', nullable: true })
+  startsOn: string | null;
+
+  @Column({ type: 'date', name: 'ends_on', nullable: true })
+  endsOn: string | null;
+
   @Column({ type: 'int', name: 'sort_order', default: 0 })
   sortOrder: number;
 

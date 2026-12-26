@@ -471,6 +471,9 @@ export class SocialBadgeEngineService {
       rarity: string;
       hidden: boolean;
       active: boolean;
+      description: string;
+      locked_title: string;
+      locked_description: string;
       earned_count: number;
     }>
   > {
@@ -487,13 +490,16 @@ export class SocialBadgeEngineService {
       counts.set(id, (counts.get(id) ?? 0) + Number(row.cnt ?? 0));
     }
 
-    return BADGE_DEFINITIONS_V1.filter((d) => d.active).map((d) => ({
+    return BADGE_DEFINITIONS_V1.map((d) => ({
       id: d.id,
       title: d.title,
       category: d.category,
       rarity: d.rarity,
       hidden: d.hidden === true,
       active: d.active,
+      description: d.description,
+      locked_title: d.hidden ? d.hiddenTitle ?? '???' : d.title,
+      locked_description: d.hidden ? d.hiddenDescription ?? d.description : d.description,
       earned_count: counts.get(d.id) ?? 0,
     }));
   }

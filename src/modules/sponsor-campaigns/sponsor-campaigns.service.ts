@@ -21,6 +21,8 @@ export type SponsorCampaignAdminItem = {
   target_count: number;
   joined_count: number;
   is_active: boolean;
+  starts_on: string | null;
+  ends_on: string | null;
   sort_order: number;
   created_at: string;
   updated_at: string;
@@ -49,6 +51,18 @@ export type AttributeJoinResult = {
   joined_count: number;
   is_active: boolean;
 };
+
+const tehranDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tehran' });
+
+function available(row: SponsorCampaign, day: string) {
+  return row.isActive && row.joinedCount < row.targetCount &&
+    (!row.startsOn || row.startsOn <= day) && (!row.endsOn || row.endsOn >= day);
+}
+
+function checkDates(row: SponsorCampaign) {
+  if (row.startsOn && row.endsOn && row.startsOn > row.endsOn)
+    throw new BadRequestException('تاریخ پایان پیش از شروع است');
+}
 
 @Injectable()
 export class SponsorCampaignsService {
@@ -108,10 +122,13 @@ export class SponsorCampaignsService {
         title: body.title.trim(),
         targetCount: body.target_count,
         joinedCount: 0,
+        startsOn: body.starts_on ?? null,
+        endsOn: body.ends_on ?? null,
         isActive: body.is_active ?? true,
         sortOrder,
       });
 
+      checkDates(row);
       const saved = await manager.save(row);
       return this.toAdminItem(saved);
     });
@@ -124,6 +141,9 @@ export class SponsorCampaignsService {
     const row = await this.campaignRepo.findOne({ where: { id } });
     if (!row) throw new NotFoundException('Sponsor campaign not found');
 
+    if (body.starts_on !== undefined) row.startsOn = body.starts_on;
+    if (body.ends_on !== undefined) row.endsOn = body.ends_on;
+    checkDates(row);
     if (body.channel_id !== undefined) {
       row.channelId = body.channel_id.trim();
     }
@@ -179,9 +199,10 @@ export class SponsorCampaignsService {
       where: { isActive: true },
       order: { sortOrder: 'ASC', createdAt: 'ASC' },
     });
+    const day = tehranDay.format(new Date());
     return {
       ok: true,
-      data: rows.map((row) => this.toBotItem(row)),
+      data: rows.filter(row => available(row, day)).map((row) => this.toBotItem(row)),
     };
   }
 
@@ -200,7 +221,7 @@ export class SponsorCampaignsService {
         lock: { mode: 'pessimistic_write' },
       });
 
-      if (!campaign) {
+      if (!campaign || !available(campaign, tehranDay.format(new Date()))) {
         return {
           attributed: false,
           joined_count: 0,
@@ -259,6 +280,8 @@ export class SponsorCampaignsService {
       target_count: row.targetCount,
       joined_count: row.joinedCount,
       is_active: row.isActive,
+      starts_on: row.startsOn,
+      ends_on: row.endsOn,
       sort_order: row.sortOrder,
       created_at: row.createdAt.toISOString(),
       updated_at: row.updatedAt.toISOString(),

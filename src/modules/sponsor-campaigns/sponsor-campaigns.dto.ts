@@ -3,6 +3,8 @@ import { Type } from 'class-transformer';
 import {
   IsBoolean,
   IsInt,
+  IsISO8601,
+  Matches,
   IsNotEmpty,
   IsOptional,
   IsString,
@@ -39,6 +41,18 @@ export class CreateSponsorCampaignDto {
   @IsOptional()
   @IsBoolean()
   is_active?: boolean;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  @IsISO8601({ strict: true })
+  starts_on?: string | null;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  @IsISO8601({ strict: true })
+  ends_on?: string | null;
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -79,6 +93,18 @@ export class UpdateSponsorCampaignDto {
   @IsOptional()
   @IsBoolean()
   is_active?: boolean;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  @IsISO8601({ strict: true })
+  starts_on?: string | null;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  @IsISO8601({ strict: true })
+  ends_on?: string | null;
 
   @ApiPropertyOptional()
   @IsOptional()
