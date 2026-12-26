@@ -194,3 +194,23 @@ CREATE TABLE IF NOT EXISTS telegram_link_tokens (
 -- notification campaigns (if missing)
 -- see shiori/sql/notifications.sql
 ```
+
+## Restricted dashboard migration
+
+Use scripts/install-shiori-migrate.sh from a reviewed commit. As administrator,
+copy it into a root-only directory, verify the copy against the reviewed SHA-256,
+then run it with /bin/sh as root. The installer validates the sudoers fragment
+and installs a root-only command. It does not connect to the database.
+
+Run as shiori-deploy before publishing the API, then publish the dashboard:
+
+    sudo -n /usr/local/sbin/shiori-migrate
+
+The tool accepts no arguments or caller SQL. It uses shiori-postgres and its
+POSTGRES_USER and POSTGRES_DB. It applies the public schema changes from
+catalog_aliases.sql and sponsor_display_dates.sql together, checks five nullable
+column definitions and commits. Require exit 0 and COMMIT. On lock timeout retry
+later. On a schema mismatch review the database before retrying. Do not enable
+DATABASE_SYNC. Future SQL requires review and reinstallation by an administrator.
+To revoke, remove /etc/sudoers.d/shiori-migrate then /usr/local/sbin/shiori-migrate
+as root and run visudo -c. This leaves existing columns intact.
