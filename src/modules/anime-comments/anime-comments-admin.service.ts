@@ -61,15 +61,15 @@ export class AnimeCommentsAdminService {
     private readonly commentsService: AnimeCommentsService,
   ) {}
 
-  async getPendingReportedCommentCount(): Promise<{ pending: number }> {
-    const rows = await this.reportsRepo.manager.query<{ pending: number }[]>(
+  async getPendingReportedCommentCount() {
+    const rows = await this.reportsRepo.manager.query<{ pending: number; oldest: Date | null }[]>(
       `
-      SELECT COUNT(DISTINCT r.comment_id)::int AS pending
+      SELECT COUNT(DISTINCT r.comment_id)::int AS pending, MIN(r.created_at) AS oldest
       FROM anime_comment_reports r
       INNER JOIN anime_comments c ON c.id = r.comment_id AND c.is_deleted = false
       `,
     );
-    return { pending: rows[0]?.pending ?? 0 };
+    return { pending: rows[0]?.pending ?? 0, oldest: rows[0]?.oldest ?? null };
   }
 
   async reportReasons(commentId: string, version: string, offset: number) {
@@ -261,11 +261,12 @@ export class AnimeCommentsAdminService {
     return { ok: true as const };
   }
 
-  async getPendingModerationCount(): Promise<{ pending: number }> {
-    const pending = await this.commentsRepo.count({
-      where: { moderationStatus: 'pending', isDeleted: false },
-    });
-    return { pending };
+  async getPendingModerationCount() {
+    const [row] = await this.commentsRepo.manager.query<{ pending: number; oldest: Date | null }[]>(
+      `SELECT COUNT(*)::int AS pending, MIN(created_at) AS oldest
+       FROM anime_comments WHERE moderation_status = 'pending' AND is_deleted = false`,
+    );
+    return row;
   }
 
   async listForModeration(query: ListAnimeCommentsAdminQueryDto) {

@@ -6,6 +6,9 @@ export type PortalAdminNavBadges = {
   support_open: number;
   anime_comments_pending: number;
   anime_comment_reports_pending: number;
+  oldest_support_at: Date | null;
+  oldest_comment_at: Date | null;
+  oldest_report_at: Date | null;
 };
 
 @Injectable()
@@ -25,6 +28,9 @@ export class PortalAdminNavService {
       support_open: support.open ?? 0,
       anime_comments_pending: comments.pending ?? 0,
       anime_comment_reports_pending: reports.pending ?? 0,
+      oldest_support_at: support.oldest,
+      oldest_comment_at: comments.oldest,
+      oldest_report_at: reports.oldest,
     };
   }
 }

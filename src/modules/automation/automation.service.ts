@@ -139,13 +139,27 @@ export class AutomationService {
     const waitingSub = await this.jobRepo.count({
       where: { state: 'WAITING_FOR_SUBTITLE' },
     });
-    const failed = await this.jobRepo.count({ where: { state: 'FAILED' } });
-    const needsReview = await this.jobRepo.count({
-      where: { state: 'NEEDS_REVIEW' },
-    });
-    const awaitingApproval = await this.jobRepo.count({
-      where: { state: 'AWAITING_APPROVAL' },
-    });
+    // Same population as the unfiltered job list. A retry starts a new wait.
+    // Ignore progress events and never infer state entry from a job's creation.
+    const queues = await this.jobRepo.manager.query<
+      { state: string; total: number; oldest: Date | null }[]
+    >(`
+      SELECT j.state, COUNT(*)::int AS total,
+        CASE WHEN COUNT(*) = COUNT(e.created_at) THEN MIN(e.created_at) END AS oldest
+      FROM automation_jobs j
+      LEFT JOIN LATERAL (
+        SELECT created_at, to_state FROM automation_job_events
+        WHERE job_id = j.id AND to_state IS NOT NULL AND from_state IS DISTINCT FROM to_state
+        ORDER BY created_at DESC, id DESC LIMIT 1
+      ) e ON e.to_state = j.state
+      WHERE j.state IN ('FAILED', 'NEEDS_REVIEW', 'AWAITING_APPROVAL')
+      GROUP BY j.state
+    `);
+    const failures = queues.find(q => q.state === 'FAILED');
+    const reviews = queues.find(q => q.state === 'NEEDS_REVIEW');
+    const approvals = queues.find(q => q.state === 'AWAITING_APPROVAL');
+    const failed = failures?.total ?? 0;
+    const needsReview = reviews?.total ?? 0;
     const awaitingArchive = await this.jobRepo.count({
       where: { state: In(['READY_FOR_ARCHIVE', 'AWAITING_MANUAL_ARCHIVE']) },
     });
@@ -184,7 +198,10 @@ export class AutomationService {
       waiting_for_subtitle: waitingSub,
       failed_jobs: failed,
       needs_review: needsReview,
-      awaiting_approval: awaitingApproval,
+      awaiting_approval: approvals?.total ?? 0,
+      oldest_failed_at: failures?.oldest ?? null,
+      oldest_review_at: reviews?.oldest ?? null,
+      oldest_approval_at: approvals?.oldest ?? null,
       awaiting_archive: awaitingArchive,
       awaiting_selection: awaitingSelection,
       searching_stuck: searchingStuck,
@@ -1075,9 +1092,16 @@ export class AutomationService {
     } else if (opts.status && opts.status !== 'all') {
       qb.andWhere('s.status = :st', { st: opts.status });
     }
-    const [rows, total] = await qb.getManyAndCount();
+    const inbox = opts.status === 'inbox'
+      ? await qb.clone().select('COUNT(*)::int', 'total')
+          .addSelect('MIN(s.createdAt)', 'oldest')
+          .orderBy().take(undefined).skip(undefined)
+          .getRawOne<{ total: number; oldest: Date | null }>()
+      : undefined;
+    const [rows, total] = inbox ? [await qb.getMany(), inbox.total] : await qb.getManyAndCount();
     return {
       total,
+      ...(inbox && { oldest_at: inbox.oldest }),
       items: rows.map((s) => ({
         ...this.toSubmissionDto(s),
         anime_title: s.anime?.title ?? null,

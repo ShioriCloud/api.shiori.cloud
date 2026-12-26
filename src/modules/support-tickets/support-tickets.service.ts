@@ -415,9 +415,20 @@ export class SupportTicketsService {
   }
 
   /** Sidebar badge: tickets awaiting staff (`open`). */
-  async getAdminOpenCount(): Promise<{ open: number }> {
-    const summary = await this.loadAdminSummary();
-    return { open: summary.open };
+  async getAdminOpenCount() {
+    // Follow-up messages do not reset the wait. A manual reopen can have no pending message.
+    const [row] = await this.ticketRepo.manager.query<{ open: number; oldest: Date | null }[]>(`
+      SELECT COUNT(*)::int AS open, MIN(COALESCE((
+        SELECT MIN(u.created_at) FROM support_ticket_messages u
+        WHERE u.ticket_id = t.id AND u.author_role = 'user'
+          AND u.created_at > COALESCE((
+            SELECT MAX(s.created_at) FROM support_ticket_messages s
+            WHERE s.ticket_id = t.id AND s.author_role = 'staff'
+          ), '-infinity'::timestamptz)
+      ), t.updated_at)) AS oldest
+      FROM support_tickets t WHERE t.status = 'open'
+    `);
+    return row;
   }
 
   private async loadUsers(ids: string[]): Promise<Map<string, TelegramUser>> {
