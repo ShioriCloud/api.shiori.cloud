@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import {
@@ -302,16 +302,16 @@ export class AnimeCommentsAdminService {
     status: 'approved' | 'rejected',
   ): Promise<{ ok: true; moderation_status: AnimeCommentModerationStatus }> {
     const id = String(commentId ?? '').trim();
-    const comment = await this.commentsRepo.findOne({ where: { id } });
-    if (!comment || comment.isDeleted) {
-      throw new NotFoundException('Comment not found');
+    const result = await this.commentsRepo.update(
+      { id, isDeleted: false, moderationStatus: 'pending' },
+      { moderationStatus: status, moderatedAt: new Date() },
+    );
+    if (result.affected !== 1) {
+      throw new ConflictException('نظر دیگر در صف بررسی نیست');
     }
-    comment.moderationStatus = status;
-    comment.moderatedAt = new Date();
-    await this.commentsRepo.save(comment);
     if (status === 'approved') {
       void this.commentsService
-        .deliverPublishNotificationsForComment(comment.id)
+        .deliverPublishNotificationsForComment(id)
         .catch(() => undefined);
     }
     return { ok: true, moderation_status: status };

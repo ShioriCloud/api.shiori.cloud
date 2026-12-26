@@ -16,7 +16,10 @@ async function run() {
     await db.synchronize()
     const comments = db.getRepository(AnimeComment)
     const reports = db.getRepository(AnimeCommentReport)
-    const service = new AnimeCommentsAdminService(comments, reports)
+    let notifications = 0
+    const service = new AnimeCommentsAdminService(comments, reports, null, null, {
+      async deliverPublishNotificationsForComment() { notifications++ },
+    })
     const { id } = await comments.save({ animeId: randomUUID(), telegramUserId: '1', body: 'test' })
     const seed = () => reports.insert(['2','3'].map(telegramUserId => ({ commentId: id, telegramUserId })))
     async function check(deleted, count) {
@@ -37,6 +40,19 @@ async function run() {
     await db.query('DROP TRIGGER fail ON anime_comment_reports')
     await service.removeComment(id)
     await check(true, 0)
+    const conflict = error => error.getStatus() === 409
+    await assert.rejects(service.moderateComment(id, 'approved'), conflict)
+    const pending = await comments.save({ animeId: randomUUID(), telegramUserId: '2', body: 'race' })
+    const approve = () => service.moderateComment(pending.id, 'approved')
+    const race = await Promise.allSettled([approve(), approve(), approve()])
+    assert.equal(race.filter(row => row.status === 'fulfilled').length, 1)
+    for (const row of race) if (row.status === 'rejected') assert.ok(conflict(row.reason))
+    const before = await comments.findOneByOrFail({ id: pending.id })
+    assert.equal(before.moderationStatus, 'approved')
+    await assert.rejects(service.moderateComment(pending.id, 'rejected'), conflict)
+    assert.deepEqual(await comments.findOneByOrFail({ id: pending.id }), before)
+    assert.equal(notifications, 1)
+    console.log('PASS concurrent approval, deleted and reviewed conflicts, one notification')
     console.log('PASS dismissal, distinct count, rollback and retry')
   } finally {
     await db.destroy()

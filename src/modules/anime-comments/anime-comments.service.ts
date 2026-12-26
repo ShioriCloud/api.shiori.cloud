@@ -496,8 +496,7 @@ export class AnimeCommentsService {
     if (String(comment.telegramUserId) !== viewerId) {
       throw new ForbiddenException('not your comment');
     }
-    comment.isDeleted = true;
-    await this.commentsRepo.save(comment);
+    await this.commentsRepo.update({ id: comment.id }, { isDeleted: true });
     return { ok: true as const };
   }
 
