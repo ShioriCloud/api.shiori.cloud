@@ -572,6 +572,9 @@ export class AutomationService {
 
   async listJobs(opts: {
     state?: string;
+    search?: string;
+    mode?: string;
+    scope?: string;
     animeId?: string;
     limit?: number;
     offset?: number;
@@ -582,9 +585,40 @@ export class AutomationService {
       .createQueryBuilder('j')
       .leftJoinAndSelect('j.anime', 'a')
       .orderBy('j.updatedAt', 'DESC')
+      .addOrderBy('j.id', 'DESC')
       .take(limit)
       .skip(offset);
     if (opts.state) qb.andWhere('j.state = :state', { state: opts.state });
+    if (opts.mode && opts.mode !== 'all') {
+      if (!['live', 'test'].includes(opts.mode)) throw new BadRequestException('Invalid job mode');
+      qb.andWhere("(j.idempotency_key LIKE 'test:%') = :test", { test: opts.mode === 'test' });
+    }
+    const search = opts.search?.trim().replace(/[۰-۹٠-٩]/g, d => String(d.charCodeAt(0) & 15));
+    if (search) {
+      const fields = ['a.title', 'j.id::text', 'trim_scale(j.episode_number)::text', 'j.selected_release_name'];
+      qb.andWhere('(' + fields.map(field =>
+        `strpos(lower(translate(${field}, '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')), lower(:search)) > 0`
+      ).join(' OR ') + ')', { search });
+    }
+    // Mirror jobProgress.ts before pagination, including publication overrides.
+    if (opts.scope && opts.scope !== 'all') {
+      if (!['active', 'attention'].includes(opts.scope)) throw new BadRequestException('Invalid job scope');
+      const states = ['AWAITING_APPROVAL'];
+      if (opts.scope === 'active') states.push(
+        'ELIGIBLE', 'WAITING_FOR_RELEASE', 'SEARCHING', 'DOWNLOAD_QUEUED', 'DOWNLOADING',
+        'DOWNLOADED', 'WAITING_FOR_SUBTITLE', 'ENCODING', 'MUXING', 'VALIDATING',
+        'READY_FOR_ARCHIVE', 'ARCHIVING', 'LINKED', 'DRAFT_QUEUED',
+      );
+      qb.andWhere(`(j.state IN (:...states) OR CASE
+        WHEN jsonb_typeof(j.progress->'publication') = 'object' THEN
+          j.progress #>> '{publication,phase}' = 'ready' OR j.progress #>> '{publication,notification}' = 'failed'
+        WHEN j.state = 'WAITING_FOR_RELEASE' AND j.progress->>'nyaa_wait_started_at' ~ '^[0-9]+$'
+          THEN (j.progress->>'nyaa_wait_started_at')::numeric <= :cutoff
+        WHEN j.state = 'SEARCHING' AND j.progress->>'nyaa_misses' ~ '^[0-9]+$'
+          THEN (j.progress->>'nyaa_misses')::numeric >= 3
+        ELSE j.state IN ('AWAITING_SELECTION','NEEDS_REVIEW','AWAITING_MANUAL_ARCHIVE','FAILED','WAITING_FOR_SUBTITLE')
+      END)`, { states, cutoff: Date.now() - 86400000 });
+    }
     if (opts.animeId)
       qb.andWhere('j.anime_id = :animeId', { animeId: opts.animeId });
     const [rows, total] = await qb.getManyAndCount();

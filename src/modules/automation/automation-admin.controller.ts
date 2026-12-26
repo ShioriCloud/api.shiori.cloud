@@ -203,9 +203,12 @@ export class AutomationAdminController {
     @Query('anime_id') animeIdSnake?: string,
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
+    @Query('search') search?: string,
+    @Query('mode') mode?: string,
+    @Query('scope') scope?: string,
   ) {
     return this.automation.listJobs({
-      state,
+      state, search, mode, scope,
       animeId: animeId ?? animeIdSnake,
       limit: limit ? Number(limit) : undefined,
       offset: offset ? Number(offset) : undefined,
