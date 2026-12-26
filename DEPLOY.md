@@ -162,7 +162,7 @@ npm run db:schema-catchup:docker
 Or only slug column:
 
 ```bash
-docker exec -i shiori-postgres psql -U shiori -d shiori < scripts/sql/anime_slug.sql
+docker exec -i postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < scripts/sql/anime_slug.sql
 ```
 
 ### Maintenance scripts (after deploy)
@@ -206,7 +206,7 @@ Run as shiori-deploy before publishing the API, then publish the dashboard:
 
     sudo -n /usr/local/sbin/shiori-migrate
 
-The tool accepts no arguments or caller SQL. It uses shiori-postgres and its
+The tool accepts no arguments or caller SQL. It uses the postgres container from /opt/postgres/docker-compose.yml and its
 POSTGRES_USER and POSTGRES_DB. It applies the public schema changes from
 catalog_aliases.sql and sponsor_display_dates.sql together, checks five nullable
 column definitions and commits. Require exit 0 and COMMIT. On lock timeout retry

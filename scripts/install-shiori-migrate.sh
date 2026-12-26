@@ -11,7 +11,7 @@ cat > "$work/tool" <<'TOOL'
 set -eu
 [ "$#" = 0 ] || exit 64
 cd /
-exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /usr/bin/docker exec -i shiori-postgres \
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root /usr/bin/docker exec -i postgres \
   /bin/sh -ec 'exec psql -X -w -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:?}" -d "${POSTGRES_DB:?}"' <<'SQL'
 BEGIN;
 SET LOCAL lock_timeout = '3s';
