@@ -11,7 +11,14 @@ import {
 import { ListAnimeCommentsAdminQueryDto } from './anime-comments-admin.dto';
 import { AnimeCommentsService } from './anime-comments.service';
 
+import { createHash } from 'node:crypto';
+
+export function reportVersion(body: string, ids: string[]) {
+  return createHash('sha256').update(JSON.stringify([body, ids.slice().sort()])).digest('hex');
+}
+
 export type AnimeCommentReportAdminItem = {
+  report_version: string;
   comment_id: string;
   body: string;
   created_at: string;
@@ -85,7 +92,7 @@ export class AnimeCommentsAdminService {
       FROM anime_comment_reports r
       INNER JOIN anime_comments c ON c.id = r.comment_id AND c.is_deleted = false
       GROUP BY r.comment_id
-      ORDER BY report_count DESC, last_report_at DESC
+      ORDER BY report_count DESC, last_report_at DESC, r.comment_id
       LIMIT $1 OFFSET $2
       `,
       [safeLimit, offset],
@@ -133,7 +140,10 @@ export class AnimeCommentsAdminService {
       string,
       AnimeCommentReportAdminItem['sample_reports']
     >();
+    const ids = new Map<string, string[]>();
     for (const report of reportRows) {
+      if (!ids.has(report.commentId)) ids.set(report.commentId, []);
+      ids.get(report.commentId)!.push(report.id);
       const list = samplesByComment.get(report.commentId) ?? [];
       if (list.length < 5) {
         list.push({
@@ -149,15 +159,18 @@ export class AnimeCommentsAdminService {
     const items: AnimeCommentReportAdminItem[] = [];
     for (const row of ranked) {
       const comment = commentById.get(row.comment_id);
-      if (!comment) continue;
+      const reportIds = ids.get(row.comment_id);
+      const samples = samplesByComment.get(row.comment_id);
+      if (!comment || !reportIds || !samples?.length) continue;
       const anime = animeById.get(comment.animeId);
       const user = userById.get(String(comment.telegramUserId));
       items.push({
         comment_id: comment.id,
+        report_version: reportVersion(comment.body, reportIds),
         body: comment.body,
         created_at: comment.createdAt.toISOString(),
-        report_count: row.report_count,
-        last_report_at: new Date(row.last_report_at).toISOString(),
+        report_count: reportIds.length,
+        last_report_at: samples[0].created_at,
         anime: {
           id: comment.animeId,
           slug: anime?.slug ?? null,
@@ -172,7 +185,7 @@ export class AnimeCommentsAdminService {
             'کاربر',
           photo_url: user?.photoUrl?.trim() || null,
         },
-        sample_reports: samplesByComment.get(comment.id) ?? [],
+        sample_reports: samples,
       });
     }
 
@@ -193,6 +206,28 @@ export class AnimeCommentsAdminService {
       await manager.delete(AnimeCommentReport, { commentId: id });
     });
     return { ok: true as const };
+  }
+
+  async dismissReviewed(commentId: string, version: string) {
+    return this.commentsRepo.manager.transaction(async (manager) => {
+      const comment = await manager.findOne(AnimeComment, {
+        where: { id: commentId, isDeleted: false },
+        lock: { mode: 'pessimistic_write' },
+      });
+      const reports = await manager.find(AnimeCommentReport, {
+        where: { commentId },
+        select: { id: true },
+      });
+      const ids = reports.map((r) => r.id);
+      const conflict = new ConflictException('نظر یا گزارش‌های آن تغییر کرده‌اند');
+      if (!comment || !ids.length || version !== reportVersion(comment.body, ids)) {
+        throw conflict;
+      }
+      // Preserve any reports inserted after the read.
+      const result = await manager.delete(AnimeCommentReport, { commentId, id: In(ids) });
+      if (result.affected !== ids.length) throw conflict;
+      return { ok: true as const };
+    });
   }
 
   async dismissReports(commentId: string) {

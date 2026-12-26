@@ -53,6 +53,11 @@ export class AnimeCommentsAdminController {
     return this.admin.removeComment(id);
   }
 
+  @Delete('comments/:id/reports/reviewed')
+  dismissReviewed(@Param('id') id: string, @Query('version') version: string) {
+    return this.admin.dismissReviewed(id, version);
+  }
+
   @Delete('comments/:id/reports')
   @ApiOperation({ summary: 'Dismiss all reports without deleting comment' })
   dismissReports(@Param('id') id: string) {

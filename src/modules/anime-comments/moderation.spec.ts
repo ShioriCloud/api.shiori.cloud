@@ -4,9 +4,28 @@ import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { PortalAuthService } from '../portal-auth/portal-auth.service';
 import { PortalAuthGuard } from '../portal-auth/portal-auth.guard';
 import { AnimeCommentsAdminController } from './anime-comments-admin.controller';
-import { AnimeCommentsAdminService } from './anime-comments-admin.service';
+import { AnimeCommentsAdminService, reportVersion } from './anime-comments-admin.service';
 
 describe('comment moderation', () => {
+  it('dismisses only the reviewed set and rejects concurrent changes', async () => {
+    const remove = jest.fn().mockResolvedValue({ affected: 2 });
+    const manager = {
+      findOne: async () => ({ body: 'body' }),
+      find: async () => [{ id: 'b' }, { id: 'a' }],
+      delete: remove,
+    };
+    const service = new AnimeCommentsAdminService(
+      { manager: { transaction: (fn: (m: typeof manager) => unknown) => fn(manager) } } as never,
+      null!, null!, null!, null!,
+    );
+    const act = (ids: string[]) => service.dismissReviewed('x', reportVersion('body', ids));
+    await expect(act(['a'])).rejects.toThrow(ConflictException);
+    expect(remove).not.toHaveBeenCalled();
+    await expect(act(['a', 'b'])).resolves.toEqual({ ok: true });
+    expect(remove.mock.calls[0][1].id.value).toEqual(['b', 'a']);
+    remove.mockResolvedValue({ affected: 1 });
+    await expect(act(['a', 'b'])).rejects.toThrow(ConflictException);
+  });
   it.each(['admin', 'moderator', 'user'])(
     'checks the current role (%s)',
     async (appRole) => {
