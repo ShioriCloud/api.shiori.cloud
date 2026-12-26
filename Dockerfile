@@ -28,5 +28,7 @@ COPY --from=builder /app/dist ./dist
 COPY scripts ./scripts
 
 EXPOSE 3000
+ARG APP_REVISION
+ENV APP_REVISION=$APP_REVISION
 
 CMD ["node", "dist/main.js"]

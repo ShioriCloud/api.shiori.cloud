@@ -70,20 +70,26 @@ export class SocialBadgeMetricsService {
       where: { telegramUserId: userId },
       select: { episodeId: true },
     });
-    const episodeIds = new Set(receiptRows.map((r) => r.episodeId));
+    const episodeIds = new Set(
+      receiptRows.map((r) => r.episodeId.toLowerCase()),
+    );
 
     const ledgerRows = await this.ledgerRepo
       .createQueryBuilder('l')
       .select('DISTINCT l.ref_id', 'ref_id')
       .where('l.telegram_user_id = :userId', { userId })
       .andWhere(`l.reason = 'free_download'`)
+      .andWhere('l.delta < 0')
       .andWhere(`l.ref_type = 'episode'`)
       .andWhere('l.ref_id IS NOT NULL')
       .getRawMany<{ ref_id: string }>();
 
     for (const row of ledgerRows) {
-      const id = String(row.ref_id ?? '').trim();
-      if (id) episodeIds.add(id);
+      const id = String(row.ref_id ?? '')
+        .trim()
+        .toLowerCase();
+      if (/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(id))
+        episodeIds.add(id);
     }
 
     const uniqueReceivedEpisodes = episodeIds.size;

@@ -22,6 +22,17 @@ describe('social-badge-catalog', () => {
     expect(SOCIAL_BADGE_TOTAL_COUNT).toBe(16);
   });
 
+  it.each([
+    ['next_episode', 1],
+    ['marathon_watcher', 25],
+    ['archive_guardian', 100],
+  ] as const)('awards %s at the distinct episode threshold', (id, count) => {
+    const earned = (n: number) =>
+      eligibleBadgeIdsV1({ ...baseMetrics(), unique_received_episodes: n });
+    expect(earned(count - 1)).not.toContain(id);
+    expect(earned(count)).toContain(id);
+  });
+
   it('unlocks episode_zero when registered', () => {
     const ids = eligibleBadgeIdsV1(baseMetrics());
     expect(ids).toContain('episode_zero');

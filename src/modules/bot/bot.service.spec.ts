@@ -19,6 +19,8 @@ import { BotService } from './bot.service';
 
 describe('BotService', () => {
   let service: BotService;
+  const query = jest.fn();
+  const recordBotVisit = jest.fn();
 
   let filesRepo: jest.Mocked<
     Pick<Repository<BotFile>, 'findOne' | 'create' | 'save'>
@@ -47,13 +49,34 @@ describe('BotService', () => {
 
         { provide: getRepositoryToken(BotFileDownloadEvent), useValue: {} },
 
-        { provide: DataSource, useValue: { query: jest.fn() } },
+        { provide: DataSource, useValue: {
+          query: jest.fn(),
+          manager: { query },
+          transaction: (run: (manager: unknown) => unknown) => run({
+            findOne: () => ({ key: '123', downloads: 0 }),
+            save: (file: BotFile) => file,
+            insert: jest.fn(),
+          }),
+        } },
 
-        { provide: TelegramUsersService, useValue: {} },
+        { provide: TelegramUsersService, useValue: { recordBotVisit } },
       ],
     }).compile();
 
     service = module.get(BotService);
+  });
+
+  it('attributes only identified deliveries after creating the visitor', async () => {
+    await service.incrementDownloads('123');
+    expect(query).not.toHaveBeenCalled();
+    await service.incrementDownloads(' 123 ', { telegram_user_id: 42 });
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('ON CONFLICT'),
+      ['42', '123'],
+    );
+    expect(recordBotVisit.mock.invocationCallOrder[0]).toBeLessThan(
+      query.mock.invocationCallOrder[0],
+    );
   });
 
   it('returns mapped DTO for active file', async () => {

@@ -1,6 +1,7 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
+import { recordBotEpisodeReceipt } from '../../common/record-episode-download-receipt';
 import {
   BotFile,
   BotFileDownloadEvent,
@@ -186,7 +187,7 @@ export class BotService {
       return updated;
     });
 
-    if (visitor?.telegram_user_id) {
+    if (visitor?.telegram_user_id && visitor.telegram_user_id > 0) {
       try {
         await this.telegramUsers.recordBotVisit({
           telegram_user_id: visitor.telegram_user_id,
@@ -196,11 +197,14 @@ export class BotService {
           language_code: visitor.language_code,
           is_premium: visitor.is_premium,
         });
+        await recordBotEpisodeReceipt(
+          this.dataSource.manager,
+          String(visitor.telegram_user_id),
+          cleanKey,
+        );
       } catch (error) {
         this.logger.warn(
-          `recordBotVisit failed user=${visitor.telegram_user_id}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
+          `Bot visit or episode receipt failed: ${error instanceof Error ? error.name : 'unknown'}`,
         );
       }
     }
