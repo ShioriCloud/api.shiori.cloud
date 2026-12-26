@@ -1,4 +1,4 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import {
@@ -12,6 +12,15 @@ import { ListAnimeCommentsAdminQueryDto } from './anime-comments-admin.dto';
 import { AnimeCommentsService } from './anime-comments.service';
 
 import { createHash } from 'node:crypto';
+
+function reportSample(report: AnimeCommentReport) {
+  return {
+    id: report.id,
+    reason: report.reason,
+    reporter_telegram_user_id: String(report.telegramUserId),
+    created_at: report.createdAt.toISOString(),
+  };
+}
 
 export function reportVersion(body: string, ids: string[]) {
   return createHash('sha256').update(JSON.stringify([body, ids.slice().sort()])).digest('hex');
@@ -61,6 +70,25 @@ export class AnimeCommentsAdminService {
       `,
     );
     return { pending: rows[0]?.pending ?? 0 };
+  }
+
+  async reportReasons(commentId: string, version: string, offset: number) {
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new BadRequestException('Invalid offset');
+    return this.commentsRepo.manager.transaction('REPEATABLE READ', async manager => {
+      const comment = await manager.findOneBy(AnimeComment, { id: commentId, isDeleted: false });
+      if (!comment) throw new NotFoundException('نظر در دسترس نیست');
+      const reports = await manager.find(AnimeCommentReport, {
+        where: { commentId }, select: { id: true },
+      });
+      if (!reports.length || version !== reportVersion(comment.body, reports.map(r => r.id))) {
+        throw new ConflictException('گزارش‌ها تغییر کرده‌اند');
+      }
+      const rows = await manager.find(AnimeCommentReport, {
+        where: { commentId }, order: { createdAt: 'DESC', id: 'DESC' },
+        skip: offset, take: 20,
+      });
+      return { total: reports.length, items: rows.map(reportSample) };
+    });
   }
 
   async listReportedComments(page = 1, limit = 20) {
@@ -134,7 +162,7 @@ export class AnimeCommentsAdminService {
 
     const reportRows = await this.reportsRepo.find({
       where: { commentId: In(commentIds) },
-      order: { createdAt: 'DESC' },
+      order: { createdAt: 'DESC', id: 'DESC' },
     });
     const samplesByComment = new Map<
       string,
@@ -146,12 +174,7 @@ export class AnimeCommentsAdminService {
       ids.get(report.commentId)!.push(report.id);
       const list = samplesByComment.get(report.commentId) ?? [];
       if (list.length < 5) {
-        list.push({
-          id: report.id,
-          reason: report.reason,
-          reporter_telegram_user_id: String(report.telegramUserId),
-          created_at: report.createdAt.toISOString(),
-        });
+        list.push(reportSample(report));
         samplesByComment.set(report.commentId, list);
       }
     }

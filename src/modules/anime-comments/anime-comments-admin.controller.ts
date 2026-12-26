@@ -3,6 +3,8 @@ import {
   Delete,
   Get,
   Param,
+  ParseIntPipe,
+  ParseUUIDPipe,
   Patch,
   Query,
   UseGuards,
@@ -45,6 +47,16 @@ export class AnimeCommentsAdminController {
   })
   listReports(@Query() query: ListAnimeCommentReportsAdminQueryDto) {
     return this.admin.listReportedComments(query.page ?? 1, query.limit ?? 20);
+  }
+
+  @Get('comments/:id/reports')
+  @ApiOperation({ summary: 'Read more report reasons for the reviewed comment version' })
+  reportReasons(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query('version') version: string,
+    @Query('offset', ParseIntPipe) offset: number,
+  ) {
+    return this.admin.reportReasons(id, version, offset);
   }
 
   @Delete('comments/:id')
