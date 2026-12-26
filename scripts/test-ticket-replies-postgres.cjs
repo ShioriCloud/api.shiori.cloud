@@ -21,6 +21,18 @@ async function test(db) {
   const [a,b] = await tickets.save(['A','B'].map(subject => ({
     subject, category:'other', telegramUserId:'11',
   })))
+  await tickets.save([
+    { subject:'C', category:'other', status:'closed', telegramUserId:'11' },
+    { subject:'D', category:'bug_report', status:'open', telegramUserId:'11' },
+  ])
+  const filtered = await service.listAdmin({ category:'other', status:'open', page:2, limit:1 })
+  assert.equal(filtered.items.length, 1)
+  assert.equal(filtered.total, 2)
+  assert.equal(filtered.totalPages, 2)
+  assert.deepEqual(filtered.summary, { open:2, answered:0, closed:1 })
+  const empty = await service.listAdmin({ category:'other', status:'answered' })
+  assert.equal(empty.total, 0)
+  assert.deepEqual(empty.summary, filtered.summary)
   const input = { body:'نمونه', request_id:randomUUID() }
   const reply = (data=input, ticket=a, actor='22') => service.replyAdmin(actor, ticket.id, data)
   await validateOrReject(Object.assign(new StaffReplyDto(), input))
