@@ -108,6 +108,8 @@ function isTest(job: AutomationJob) {
 @Injectable()
 export class AutomationService {
   private readonly logger = new Logger(AutomationService.name);
+  private lastWorkerSeenAt: string | null = null;
+  private lastWorkerId: string | null = null;
 
   constructor(
     @InjectRepository(Anime) private readonly animeRepo: Repository<Anime>,
@@ -206,6 +208,8 @@ export class AutomationService {
       awaiting_selection: awaitingSelection,
       searching_stuck: searchingStuck,
       needs_attention: needsAttention,
+      worker_last_seen_at: this.lastWorkerSeenAt,
+      worker_id: this.lastWorkerId,
     };
   }
 
@@ -1820,6 +1824,10 @@ export class AutomationService {
   async claimJobs(workerId: string, limitRaw?: number, testMode = false) {
     const limit = Math.min(10, Math.max(1, Number(limitRaw) || 3));
     const worker = String(workerId || 'worker').slice(0, 120);
+    if (!testMode) {
+      this.lastWorkerSeenAt = new Date().toISOString();
+      this.lastWorkerId = worker;
+    }
     const staleBefore = new Date(Date.now() - 30 * 60 * 1000);
 
     // Apply the schedule before LIMIT so sleeping jobs cannot starve the queue.
