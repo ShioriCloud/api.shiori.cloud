@@ -164,7 +164,9 @@ export class AnimeAdminService {
   private catalogSearch(fields: string[]) {
     const normalize = (field: string) =>
       `regexp_replace(translate(lower(${field}), 'يىك', 'ییک'), '[[:space:]‌ـَُِّْ]+', '', 'g')`;
-    return fields.map(field => `strpos(${normalize(field)}, ${normalize(':term')}) > 0`).join(' OR ');
+    return fields
+      .map((field) => `strpos(${normalize(field)}, ${normalize(':term')}) > 0`)
+      .join(' OR ');
   }
 
   private toGenre(g: AnimeGenre & { animeCount?: number }) {
@@ -311,7 +313,36 @@ export class AnimeAdminService {
     );
   }
 
+  private animeDate(value: unknown, label: string) {
+    if (value === undefined || value === null) return value;
+    if (typeof value === 'string' && /^[1-9]\d{3}-\d{2}-\d{2}$/.test(value)) {
+      const date = new Date(value + 'T00:00:00Z');
+      if (
+        Number.isFinite(date.getTime()) &&
+        date.toISOString().slice(0, 10) === value
+      ) {
+        return value;
+      }
+    }
+    throw new BadRequestException(
+      `تاریخ ${label} باید یک تاریخ میلادی معتبر با قالب YYYY-MM-DD باشد.`,
+    );
+  }
+
   private applyAnimeFields(anime: Anime, body: Payload) {
+    const start = this.animeDate(
+      this.pick(body, 'start_date', 'startDate'),
+      'شروع',
+    );
+    const end = this.animeDate(this.pick(body, 'end_date', 'endDate'), 'پایان');
+    // Omitted fields retain their stored value. Explicit null clears a date.
+    const from = start === undefined ? anime.startDate : start;
+    const to = end === undefined ? anime.endDate : end;
+    if (from && to && from > to) {
+      throw new BadRequestException(
+        'تاریخ پایان نباید پیش از تاریخ شروع باشد.',
+      );
+    }
     const assign = <K extends keyof Anime>(
       key: K,
       val: Anime[K] | undefined,
@@ -373,11 +404,8 @@ export class AnimeAdminService {
       this.pick<number | null>(body, 'anilist_id', 'anilistId'),
     );
     assign('malId', this.pick<number | null>(body, 'mal_id', 'malId'));
-    assign(
-      'startDate',
-      this.pick<string | null>(body, 'start_date', 'startDate'),
-    );
-    assign('endDate', this.pick<string | null>(body, 'end_date', 'endDate'));
+    assign('startDate', start);
+    assign('endDate', end);
     assign(
       'episodePackTitle',
       this.pick<string | null>(body, 'episode_pack_title', 'episodePackTitle'),
@@ -1066,7 +1094,8 @@ export class AnimeAdminService {
     const expected = body.id ? asRecord(body.expected) : {};
     const seriesChanges =
       body.series === undefined ? undefined : asRecord(body.series);
-    const { id: _ignored, ...fields } = changes;
+    const fields = { ...changes };
+    delete fields.id;
     const creationId = body.creation_id;
     if (
       creationId !== undefined &&
@@ -1655,9 +1684,12 @@ export class AnimeAdminService {
     const { paginate, page, limit, sortOrder } = this.catalogListPaging(query);
     const qb = this.genreRepo.createQueryBuilder('g');
     if (query?.search?.trim()) {
-      qb.where(this.catalogSearch(['g.slug', 'g.alias', 'g.name_en', 'g.name_fa']), {
-        term: query.search.trim(),
-      });
+      qb.where(
+        this.catalogSearch(['g.slug', 'g.alias', 'g.name_en', 'g.name_fa']),
+        {
+          term: query.search.trim(),
+        },
+      );
     }
 
     const sortBy = query?.sortBy;
@@ -1678,17 +1710,24 @@ export class AnimeAdminService {
     }
 
     const [rows, total] = paginate
-      ? await qb.skip((page - 1) * limit).take(limit).getManyAndCount()
+      ? await qb
+          .skip((page - 1) * limit)
+          .take(limit)
+          .getManyAndCount()
       : [await qb.getMany(), 0];
-    const counts = rows.length ? await this.genreLinkRepo
-      .createQueryBuilder('l')
-      .select('l.genreId', 'id')
-      .addSelect('COUNT(DISTINCT l.animeId)', 'count')
-      .where('l.genreId IN (:...ids)', { ids: rows.map(row => row.id) })
-      .groupBy('l.genreId')
-      .getRawMany<{ id: string; count: string }>() : [];
-    const byId = new Map(counts.map(row => [row.id, Number(row.count)]));
-    const items = rows.map(g => this.toGenre({ ...g, animeCount: byId.get(g.id) ?? 0 }));
+    const counts = rows.length
+      ? await this.genreLinkRepo
+          .createQueryBuilder('l')
+          .select('l.genreId', 'id')
+          .addSelect('COUNT(DISTINCT l.animeId)', 'count')
+          .where('l.genreId IN (:...ids)', { ids: rows.map((row) => row.id) })
+          .groupBy('l.genreId')
+          .getRawMany<{ id: string; count: string }>()
+      : [];
+    const byId = new Map(counts.map((row) => [row.id, Number(row.count)]));
+    const items = rows.map((g) =>
+      this.toGenre({ ...g, animeCount: byId.get(g.id) ?? 0 }),
+    );
     if (!paginate) return items;
     return this.catalogListResult(
       items,
@@ -1703,7 +1742,8 @@ export class AnimeAdminService {
     const id = body.id ? String(body.id) : null;
     if (id) {
       const genre = await this.genreRepo.findOne({ where: { id } });
-      if (genre && body.alias !== undefined) genre.alias = this.catalogAlias(body.alias);
+      if (genre && body.alias !== undefined)
+        genre.alias = this.catalogAlias(body.alias);
       if (!genre) throw new NotFoundException('Genre not found');
       const slug =
         body.slug !== undefined ? String(body.slug).trim() : genre.slug;
@@ -1803,7 +1843,8 @@ export class AnimeAdminService {
     const id = body.id ? String(body.id) : null;
     if (id) {
       const studio = await this.studioRepo.findOne({ where: { id } });
-      if (studio && body.alias !== undefined) studio.alias = this.catalogAlias(body.alias);
+      if (studio && body.alias !== undefined)
+        studio.alias = this.catalogAlias(body.alias);
       if (!studio) throw new NotFoundException('Studio not found');
       if (body.slug !== undefined) studio.slug = String(body.slug).trim();
       if (body.name !== undefined) studio.name = String(body.name).trim();
@@ -1814,7 +1855,13 @@ export class AnimeAdminService {
     if (!slug || !name)
       throw new BadRequestException('slug and name are required');
     return this.toStudio(
-      await this.studioRepo.save(this.studioRepo.create({ slug, name, alias: this.catalogAlias(body.alias) })),
+      await this.studioRepo.save(
+        this.studioRepo.create({
+          slug,
+          name,
+          alias: this.catalogAlias(body.alias),
+        }),
+      ),
     );
   }
 
@@ -1948,7 +1995,8 @@ export class AnimeAdminService {
     const id = body.id ? String(body.id) : null;
     if (id) {
       const t = await this.translatorRepo.findOne({ where: { id } });
-      if (t && body.alias !== undefined) t.alias = this.catalogAlias(body.alias);
+      if (t && body.alias !== undefined)
+        t.alias = this.catalogAlias(body.alias);
       if (!t) throw new NotFoundException('Translator not found');
       if (body.slug !== undefined) t.slug = String(body.slug).trim();
       if (body.name !== undefined) t.name = String(body.name).trim();
