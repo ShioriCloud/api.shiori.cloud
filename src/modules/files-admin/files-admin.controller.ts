@@ -15,6 +15,7 @@ import { PortalAuthGuard } from '../portal-auth/portal-auth.guard';
 import {
   AddFilePackItemDto,
   AddFilePackItemsBulkDto,
+  CreateFilePackDto,
   FilePickerKeysQueryDto,
   FilePickerRecentQueryDto,
   FilePickerSearchBodyDto,
@@ -155,6 +156,12 @@ export class FilesAdminController {
   @Post('packs')
   upsertPack(@Body() body: UpsertFilePackDto) {
     return this.filesAdminService.upsertPack(body);
+  }
+
+  @Post('packs/create')
+  @ApiOperation({ summary: 'Create a new file pack (409 if slug exists)' })
+  createPack(@Body() body: CreateFilePackDto) {
+    return this.filesAdminService.createPack(body);
   }
 
   @Delete('packs/:id')

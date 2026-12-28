@@ -1,6 +1,7 @@
 import {
   Injectable,
   BadRequestException,
+  ConflictException,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -18,6 +19,7 @@ import {
 import { isUuid } from '../../common/uuid.util';
 import {
   AddFilePackItemDto,
+  CreateFilePackDto,
   FilePickerRecentQueryDto,
   FilePickerSearchBodyDto,
   FilePickerSearchQueryDto,
@@ -2226,6 +2228,53 @@ export class FilesAdminService {
       is_active: saved.isActive !== false,
       created_at: saved.createdAt?.toISOString?.() ?? null,
       file_count: fileCount,
+    };
+  }
+
+  async createPack(dto: CreateFilePackDto): Promise<FilePackRow> {
+    const slug = String(dto.slug ?? '').trim();
+    const title = String(dto.title ?? '').trim();
+    if (!slug) {
+      throw new BadRequestException('اسلاگ پک نمی‌تواند خالی باشد');
+    }
+    if (!title) {
+      throw new BadRequestException('عنوان پک نمی‌تواند خالی باشد');
+    }
+
+    const existing = await this.packsRepo.findOne({ where: { slug } });
+    if (existing) {
+      throw new ConflictException(`پکی با اسلاگ «${slug}» از قبل وجود دارد`);
+    }
+
+    const pack = this.packsRepo.create({
+      slug,
+      title,
+      description:
+        dto.description != null ? String(dto.description).trim() || null : null,
+      isActive: dto.is_active ?? true,
+    });
+
+    let saved: FilePack;
+    try {
+      saved = await this.packsRepo.save(pack);
+    } catch (err: unknown) {
+      const pgCode =
+        (err as { code?: string; driverError?: { code?: string } })?.code ??
+        (err as { driverError?: { code?: string } })?.driverError?.code;
+      if (pgCode === '23505') {
+        throw new ConflictException(`پکی با اسلاگ «${slug}» از قبل وجود دارد`);
+      }
+      throw err;
+    }
+
+    return {
+      id: saved.id,
+      slug: saved.slug,
+      title: saved.title,
+      description: saved.description,
+      is_active: saved.isActive !== false,
+      created_at: saved.createdAt?.toISOString?.() ?? null,
+      file_count: 0,
     };
   }
 

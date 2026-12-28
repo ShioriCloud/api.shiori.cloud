@@ -7,14 +7,17 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   UseGuards,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { FeaturedSliderService } from '../featured-slider/featured-slider.service';
 import { PortalAuthGuard } from '../portal-auth/portal-auth.guard';
 import {
   CreateHomeBlockDto,
   ReorderHomeBlocksDto,
   ToggleHomeBlockDto,
+  UpdateFeaturedSliderDto,
   UpdateHomeBlockDto,
 } from './home-admin.dto';
 import { HomeAdminService } from './home-admin.service';
@@ -23,7 +26,22 @@ import { HomeAdminService } from './home-admin.service';
 @Controller('home-admin')
 @UseGuards(PortalAuthGuard)
 export class HomeAdminController {
-  constructor(private readonly homeAdminService: HomeAdminService) {}
+  constructor(
+    private readonly homeAdminService: HomeAdminService,
+    private readonly featuredSliderService: FeaturedSliderService,
+  ) {}
+
+  @Get('featured-slider')
+  @ApiOperation({ summary: 'Get featured slider configuration and items' })
+  getFeaturedSlider() {
+    return this.featuredSliderService.getAdminState();
+  }
+
+  @Put('featured-slider')
+  @ApiOperation({ summary: 'Update featured slider configuration/membership' })
+  updateFeaturedSlider(@Body() body: UpdateFeaturedSliderDto) {
+    return this.featuredSliderService.updateAdminState(body);
+  }
 
   @Get('blocks')
   @ApiOperation({ summary: 'List all home blocks' })

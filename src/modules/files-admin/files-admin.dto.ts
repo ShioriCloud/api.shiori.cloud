@@ -227,6 +227,26 @@ export class UpsertFilePackDto {
   is_active!: boolean;
 }
 
+export class CreateFilePackDto {
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty({ message: 'اسلاگ پک نمی‌تواند خالی باشد' })
+  slug!: string;
+
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty({ message: 'عنوان پک نمی‌تواند خالی باشد' })
+  title!: string;
+
+  @IsOptional()
+  @IsString()
+  description?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  is_active?: boolean;
+}
+
 export class AddFilePackItemDto {
   @IsString()
   file_key!: string;

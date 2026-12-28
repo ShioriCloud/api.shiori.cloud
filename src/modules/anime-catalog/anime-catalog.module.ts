@@ -16,11 +16,13 @@ import {
   TelegramUser,
   UserAnimeListEntry,
 } from '../../entities';
+import { FeaturedSliderModule } from '../featured-slider/featured-slider.module';
 import { AnimeCatalogController } from './anime-catalog.controller';
 import { AnimeCatalogService } from './anime-catalog.service';
 
 @Module({
   imports: [
+    FeaturedSliderModule,
     TypeOrmModule.forFeature([
       Anime,
       AnimeGenre,

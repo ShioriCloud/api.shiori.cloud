@@ -34,6 +34,11 @@ import {
   TelegramUser,
   UserAnimeListEntry,
 } from '../../entities';
+import { FeaturedSliderService } from '../featured-slider/featured-slider.service';
+import {
+  computePublicFeatured,
+  isDefaultFeaturedSliderConfig,
+} from '../featured-slider/featured-slider.util';
 
 export type AnimeGenreDto = {
   slug: string;
@@ -160,6 +165,7 @@ export class AnimeCatalogService {
     private readonly botFileRepo: Repository<BotFile>,
     @InjectRepository(TelegramUser)
     private readonly telegramUserRepo: Repository<TelegramUser>,
+    private readonly featuredSliderService: FeaturedSliderService,
   ) {}
 
   private num(value: string | number | null | undefined): number | undefined {
@@ -330,11 +336,23 @@ export class AnimeCatalogService {
   }
 
   async listFeatured(limit = 10): Promise<AnimeCardDto[]> {
-    const rows = await this.animeRepo.find({
+    const config = await this.featuredSliderService.loadConfig();
+    if (isDefaultFeaturedSliderConfig(config)) {
+      const rows = await this.animeRepo.find({
+        where: { isFeatured: true },
+        order: { createdAt: 'DESC' },
+        ...(limit > 0 ? { take: limit } : {}),
+      });
+      const genreMap = await this.loadGenresForAnimeIds(rows.map((r) => r.id));
+      return rows.map((row) => this.toCard(row, genreMap.get(row.id) ?? []));
+    }
+
+    const allFeatured = await this.animeRepo.find({
       where: { isFeatured: true },
       order: { createdAt: 'DESC' },
-      ...(limit > 0 ? { take: limit } : {}),
     });
+    const ordered = computePublicFeatured(allFeatured, config);
+    const rows = limit > 0 ? ordered.slice(0, limit) : ordered;
     const genreMap = await this.loadGenresForAnimeIds(rows.map((r) => r.id));
     return rows.map((row) => this.toCard(row, genreMap.get(row.id) ?? []));
   }

@@ -1,3 +1,13 @@
+## ۲۰۲۶-۱۲-۲۸ | پشتیبانی اسلایدر «پیشنهاد ویژه» و ساخت امن پک
+
+مبنا master در ec7d127. بدون مهاجرت دیتابیس: تنظیمات اسلایدر به‌صورت یک ردیف JSON در جدول موجود bot_settings با کلید home_featured_slider ذخیره می‌شود (sort_mode، ordered_ids، pinned_ids، windows). تا وقتی این ردیف وجود ندارد یا پیش‌فرض است، GET /api/v1/anime-catalog/featured دقیقاً مثل قبل (createdAt DESC) پاسخ می‌دهد و شکل پاسخ (آرایهٔ AnimeCardDto) تغییر نکرده است.
+
+- GET /api/v1/home-admin/featured-slider و PUT /api/v1/home-admin/featured-slider (PortalAuthGuard): خواندن و ذخیرهٔ حالت مرتب‌سازی (manual، start_date، popularity، newest)، ترتیب دستی، سنجاق، بازهٔ زمانی نمایش و در صورت ارسال featured_ids عضویت کامل اسلایدر (تغییر is_featured به‌صورت تراکنشی).
+- POST /api/v1/files-admin/packs/create: ساخت فقط‌ایجاد پک؛ اگر اسلاگ وجود داشته باشد 409 برمی‌گرداند. POST /files-admin/packs (upsert) بدون تغییر ماند.
+- مینی‌اپ shiori.cloud فهرست را سمت کلاینت بین سه تب تقسیم می‌کند و ترتیب نسبی را حفظ می‌کند، پس به تغییر نیاز ندارد.
+- بررسی: tsc -p tsconfig.build.json بدون خطا، nest build موفق، jest ۲۷ suite موفق و ۱ skipped، ۱۹۰ تست موفق و ۱۳ skipped. تست HTTP واقعی و دیتابیس اجرا نشد.
+- ترتیب انتشار: ابتدا این API، سپس پنل dash.shiori.cloud که از این اندپوینت‌ها استفاده می‌کند.
+
 ## ۲۰۲۶-۱۲-۲۸ | تحویل برای پوش بدون انتشار
 
 API نسخه 0.1.0 روی master تا 81e9970 شامل تست قرارداد و گزارش‌های زیر است. تغییر اجرایی پنل در 59ffe90 مستقل از این تست است. برای جلوگیری از انتشار خودکار، کامیت تحویل با [skip ci] ثبت می‌شود. در این نوبت اختلاف با ریموت بررسی شد. تست‌ها تکرار نشدند و سلامت زنده بررسی نشد. گام بعد تطبیق قرارداد پیش‌نمایش ورکر با API است.
