@@ -977,6 +977,12 @@ export class FilesAdminService {
       const usedKeys = await this.getReferencedFileKeysSet();
       this.applyOrphanOnlyFilter(qb, usedKeys);
     }
+    if (query.staleOnly) {
+      this.applyStaleFileFilter(qb);
+    }
+    if (query.zeroDownloads) {
+      qb.andWhere('COALESCE(f.downloads, 0) = 0');
+    }
     this.applyFileSearch(qb, query.search);
 
     const total = await qb.clone().getCount();
