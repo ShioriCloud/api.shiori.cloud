@@ -1043,6 +1043,17 @@ export class AutomationService {
     });
     if (existing) {
       if (testMode || existing.extractedMeta?.test_mode === true) {
+        // A crash after commit can lose the response. Acknowledge only the
+        // original queued test delivery, never a new test or a mode change.
+        const intakeId = (body.extracted_meta ?? body.extractedMeta)?.intake_id;
+        if (testMode && existing.extractedMeta?.test_mode === true &&
+            typeof intakeId === 'string' && isUUID(intakeId) &&
+            existing.extractedMeta.intake_id === intakeId &&
+            existing.telegramFileId === (body.telegram_file_id ?? body.telegramFileId) &&
+            existing.originalFileName === fileName) {
+          return { ok: true as const, duplicate: true as const,
+            submission: this.toSubmissionDto(existing), job: null };
+        }
         throw new BadRequestException('Duplicate test submission. Use a new Telegram post.');
       }
       if (existing.status === 'archived') {

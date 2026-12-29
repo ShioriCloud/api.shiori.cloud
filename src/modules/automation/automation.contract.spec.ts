@@ -545,6 +545,35 @@ describe('durable archive receipts', () => {
 });
 
 describe('subtitle redelivery', () => {
+  it('acknowledges the same durable test delivery after a lost response only', async () => {
+    const f = fixture();
+    const body = {
+      ...post,
+      extracted_meta: {
+        file_unique_id: 'stable',
+        intake_id: '8fa24abb-63b2-4c33-9dcc-4539d94dae00',
+      },
+    };
+    const result = await f.bot.ingestTest(body);
+    await expect(f.bot.ingestTest(body)).resolves.toMatchObject({
+      ok: true,
+      duplicate: true,
+      job: null,
+      submission: { id: result.submission.id, test_mode: true },
+    });
+    await expect(
+      f.bot.ingestTest({ ...body, telegram_file_id: 'other' }),
+    ).rejects.toThrow('Duplicate test');
+    await expect(
+      f.bot.ingestTest({
+        ...body,
+        extracted_meta: { intake_id: '8fa24abb-63b2-4c33-9dcc-4539d94dae01' },
+      }),
+    ).rejects.toThrow('Duplicate test');
+    await expect(f.bot.ingestSubtitle(body)).rejects.toThrow('Duplicate test');
+    expect(f.jobs.rows.size).toBe(1);
+    expect(f.events).toHaveBeenCalledTimes(1);
+  });
   it.each(['CANCELLED', 'FAILED'] as const)(
     'preserves %s until an explicit retry',
     async (state) => {
