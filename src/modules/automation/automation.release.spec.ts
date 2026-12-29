@@ -295,6 +295,10 @@ it('isolates a test subtitle even when re-submitted through normal intake', asyn
     findOne: jest.fn().mockResolvedValueOnce(null).mockResolvedValue(sub),
   };
   const jobRepo = {
+    manager: {
+      transaction: (run: (manager: object) => unknown): unknown =>
+        run({ getRepository: () => jobRepo }),
+    },
     create: (data: object) => ({ id: 'test-job', ...data }),
     save: async (data: object) => data,
     findOne: jest.fn().mockResolvedValue(null),

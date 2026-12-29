@@ -69,6 +69,53 @@ function table<T extends { id: string }>(prefix: string) {
 
 function fixture() {
   const jobs = table<AutomationJob>('job');
+  // Model transaction-scoped row locks. The PostgreSQL test exercises the
+  // real lease predicate, expiry, LIMIT and lock contention.
+  const locked = new Set<string>();
+  const jobManager = {
+    async transaction(run: (manager: object) => Promise<unknown>) {
+      const held: string[] = [];
+      const repo = {
+        find(opts: {
+          where: Record<string, unknown>[];
+          lock: object;
+          take: number;
+        }) {
+          expect(opts.lock).toEqual({
+            mode: 'pessimistic_write',
+            onLocked: 'skip_locked',
+          });
+          const where = opts.where.map(({ state, idempotencyKey }) => ({
+            state,
+            idempotencyKey,
+          }));
+          const rows = jobs
+            .find({ where })
+            .filter((j) => !locked.has(j.id))
+            .slice(0, opts.take);
+          for (const row of rows) {
+            locked.add(row.id);
+            held.push(row.id);
+          }
+          return rows;
+        },
+        update(
+          where: { id: FindOperator<string> },
+          patch: Partial<AutomationJob>,
+        ) {
+          for (const row of jobs.find({ where })) {
+            expect(held).toContain(row.id);
+            jobs.save({ ...row, ...patch });
+          }
+        },
+      };
+      try {
+        return await run({ getRepository: () => repo });
+      } finally {
+        held.forEach((id) => locked.delete(id));
+      }
+    },
+  };
   const subs = table<SubtitleSubmission>('sub');
   const anime = { id: 'series', title: 'Series' };
   const render = jest.fn().mockResolvedValue({
@@ -109,7 +156,7 @@ function fixture() {
       animeRepo: { findOne: () => anime },
       profileRepo: { findOne: () => null },
       subRepo: subs,
-      jobRepo: { ...jobs, createQueryBuilder: paired },
+      jobRepo: { ...jobs, manager: jobManager, createQueryBuilder: paired },
       eventRepo: { create: (e: unknown) => e, save: events },
       channelDrafts: { createFromEpisode: render },
       logger: { warn: jest.fn() },
@@ -315,21 +362,21 @@ it.each([true, false])(
   },
 );
 
-describe('known recovery gaps (change expectations when fixing)', () => {
-  it('two workers reading before either save can receive the same job', async () => {
-    const f = fixture();
-    await f.bot.ingestSubtitle(post);
-    const [a, b] = await Promise.all([
-      f.claim(false, 'first'),
-      f.claim(false, 'second'),
-    ]);
-    expect(a.items).toHaveLength(1);
-    expect(b.items).toMatchObject([
-      { id: a.items[0].id, claimed_by: 'second' },
-    ]);
-    expect(a.items[0].claimed_by).toBe('first');
-  });
+it('returns a contested job to exactly one worker', async () => {
+  const f = fixture();
+  await f.bot.ingestSubtitle(post);
+  const [a, b] = await Promise.all([
+    f.claim(false, 'first'),
+    f.claim(false, 'second'),
+  ]);
+  const items = [...a.items, ...b.items];
+  expect(items).toHaveLength(1);
+  const owner = a.items.length ? 'first' : 'second';
+  expect(items[0].claimed_by).toBe(owner);
+  expect(f.jobs.rows.get(items[0].id)?.claimedBy).toBe(owner);
+});
 
+describe('known recovery gaps (change expectations when fixing)', () => {
   it('cannot reclaim or admin-retry LINKED after interruption before rendering', async () => {
     const f = fixture();
     await f.bot.ingestSubtitle(post);

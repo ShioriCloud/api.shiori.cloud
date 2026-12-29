@@ -1828,38 +1828,41 @@ export class AutomationService {
       this.lastWorkerSeenAt = new Date().toISOString();
       this.lastWorkerId = worker;
     }
-    const staleBefore = new Date(Date.now() - 30 * 60 * 1000);
+    const started = new Date();
+    const staleBefore = new Date(started.getTime() - 30 * 60 * 1000);
 
     // Apply the schedule before LIMIT so sleeping jobs cannot starve the queue.
     const idempotencyKey = testMode ? Like('test:%') : Not(Like('test:%'));
-    const candidates = await this.jobRepo.find({
-      where: [
-        { state: In(WORKER_CLAIMABLE_STATES.filter(s => s !== 'WAITING_FOR_RELEASE')), idempotencyKey },
-        {
-          state: 'WAITING_FOR_RELEASE', idempotencyKey,
-          progress: Raw(alias => `COALESCE((${alias} ->> 'nyaa_next_at')::bigint, 0) <= :due`, { due: Date.now() }),
-        },
-      ],
-      order: { updatedAt: 'ASC' },
-      take: limit * 3,
-      relations: { anime: true },
+    // The owner polls again between steps. A request already in flight must
+    // not reclaim a lease acquired after that request started.
+    const claimedAt = Raw(
+      alias => `(${alias} IS NULL OR "claimed_by" IS NULL OR ${alias} < :staleBefore
+        OR ("claimed_by" = :worker AND ${alias} < :started))`,
+      { staleBefore, worker, started },
+    );
+    const claimed = await this.jobRepo.manager.transaction(async manager => {
+      const repo = manager.getRepository(this.jobRepo.target);
+      const jobs = await repo.find({
+        where: [
+          { state: In(WORKER_CLAIMABLE_STATES.filter(s => s !== 'WAITING_FOR_RELEASE')), idempotencyKey, claimedAt },
+          {
+            state: 'WAITING_FOR_RELEASE', idempotencyKey, claimedAt,
+            progress: Raw(alias => `COALESCE((${alias} ->> 'nyaa_next_at')::bigint, 0) <= :due`, { due: started.getTime() }),
+          },
+        ],
+        order: { updatedAt: 'ASC', id: 'ASC' },
+        take: limit,
+        lock: { mode: 'pessimistic_write', onLocked: 'skip_locked' },
+        // PostgreSQL cannot lock the nullable side of a LEFT JOIN.
+        relationLoadStrategy: 'query',
+        relations: { anime: true },
+      });
+      if (!jobs.length) return jobs;
+      const now = new Date();
+      const lease = { claimedBy: worker, claimedAt: now, updatedAt: now };
+      await repo.update({ id: In(jobs.map(job => job.id)) }, lease);
+      return jobs.map(job => Object.assign(job, lease));
     });
-
-    const claimed: AutomationJob[] = [];
-    for (const job of candidates) {
-      if (claimed.length >= limit) break;
-      const stale =
-        !job.claimedAt ||
-        job.claimedAt < staleBefore ||
-        job.claimedBy === worker;
-      if (job.claimedBy && job.claimedBy !== worker && !stale) continue;
-
-      job.claimedAt = new Date();
-      job.claimedBy = worker;
-      job.updatedAt = new Date();
-      await this.jobRepo.save(job);
-      claimed.push(job);
-    }
 
     const profiles = new Map<string, AnimeSourceProfile>();
     const submissions = new Map<string, SubtitleSubmission>();

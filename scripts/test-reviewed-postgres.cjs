@@ -11,8 +11,11 @@ const title = new EntitySchema({name:'Title',columns:{id:{type:Number,primary:tr
 const queue = new EntitySchema({
   name:'Queue',columns:{
     id:{type:'uuid',primary:true},updatedAt:{type:Date,name:'updated_at'},
+    claimedAt:{type:'timestamptz',name:'claimed_at',nullable:true},
+    claimedBy:{type:String,name:'claimed_by',nullable:true},
     idempotencyKey:{type:String,name:'idempotency_key'},state:{type:String},progress:{type:'jsonb'},
     episodeNumber:{type:'numeric',name:'episode_number'},selectedReleaseName:{type:String,name:'selected_release_name'},
+    animeId:{type:Number,name:'anime_id'},
   },relations:{anime:{type:'many-to-one',target:'Title',joinColumn:{name:'anime_id'}}}
 })
 async function testQueue(db) {
@@ -40,6 +43,55 @@ async function testQueue(db) {
   assert.equal((await list({scope:'attention',limit:1,offset:3})).items[0].id,rows[0].id)
   assert.equal((await list({offset:80})).items.length,5)
   console.log('PASS queue search before pagination, scope, literals, mode and offset')
+}
+async function testClaims(db) {
+  const jobRepo = db.getRepository(queue)
+  const service = Object.assign(Object.create(AutomationService.prototype), {
+    jobRepo, profileRepo: { findOne: async () => null },
+  })
+  const claim = async (worker, test = false) => (await service.claimJobs(worker, 1, test)).items
+  const add = (n, fields = {}) => jobRepo.save({
+    id: randomUUID(), animeId: 2, episodeNumber: n, selectedReleaseName: 'fixture',
+    state: 'ELIGIBLE', idempotencyKey: 'sub:' + n, updatedAt: new Date(n), progress: {}, ...fields,
+  })
+  await jobRepo.clear()
+  const first = await add(1)
+  const results = await Promise.all(['one','two','three','four'].map(name => claim(name)))
+  const winners = results.flat()
+  assert.equal(winners.length, 1)
+  const owner = winners[0].claimed_by
+  assert.equal(winners[0].id, first.id)
+  assert.equal(winners[0].anime_title, 'Newest')
+  assert.equal((await jobRepo.findOneByOrFail({id:first.id})).claimedBy, owner)
+  assert.deepEqual(await claim('outsider'), [])
+  assert.equal((await claim(owner))[0].id, first.id)
+  await jobRepo.update(first.id,{claimedAt:new Date(Date.now()-31*60000)})
+  assert.equal((await claim('replacement'))[0].id, first.id)
+
+  // Hold a lock on the oldest available job using a separate connection.
+  // Active leases and sleeping releases must not consume the one available slot.
+  for(let n=2;n<7;n++) await add(n,{claimedBy:'busy',claimedAt:new Date()})
+  const test = await add(7,{idempotencyKey:'test:7'})
+  await add(8,{state:'WAITING_FOR_RELEASE',progress:{nyaa_next_at:Date.now()+60000}})
+  const locked = await add(9)
+  const due = await add(10,{state:'WAITING_FOR_RELEASE',progress:{nyaa_next_at:1}})
+  await db.transaction(async manager => {
+    await manager.getRepository(queue).findOneOrFail({
+      where:{id:locked.id},lock:{mode:'pessimistic_write'},
+    })
+    assert.equal((await claim('free'))[0].id, due.id)
+  })
+  assert.equal((await claim('next'))[0].id, locked.id)
+  assert.deepEqual(await claim('live'), [])
+  assert.equal((await claim('sandbox',true))[0].id,test.id)
+  const sameWorker = await add(11)
+  const simultaneous = await Promise.all([claim('same'),claim('same'),claim('same')])
+  assert.deepEqual(simultaneous.flat().map(j => j.id), [sameWorker.id])
+  const batch = await Promise.all([12,13,14,15].map(n => add(n)))
+  const batches = await Promise.all(['left','right'].map(name => service.claimJobs(name,2)))
+  assert.deepEqual(batches.map(b => b.items.length), [2,2])
+  assert.deepEqual(batches.flatMap(b => b.items.map(j => j.id)).sort(), batch.map(j => j.id).sort())
+  console.log('PASS concurrent claims, renewal, expiry, locked rows, scheduling and mode isolation')
 }
 const { AnimeComment } = require('../dist/entities/anime-comment.entity')
 const { AnimeCommentReport } = require('../dist/entities/anime-comment-report.entity')
@@ -110,8 +162,10 @@ async function run() {
       type:'postgres',host:'127.0.0.1',port,username:'postgres',password,database:'postgres',
       uuidExtension:'pgcrypto', installExtensions:false,
       entities:[AnimeComment,AnimeCommentReport,BootQuote,title,queue], synchronize:true,
+      extra:{statement_timeout:5000},
     }).initialize()
     await testQueue(db)
+    await testClaims(db)
     await test(db)
   } finally {
     if (db) await db.destroy()
