@@ -13,6 +13,11 @@ const queue = new EntitySchema({
     id:{type:'uuid',primary:true},updatedAt:{type:Date,name:'updated_at'},
     claimedAt:{type:'timestamptz',name:'claimed_at',nullable:true},
     claimedBy:{type:String,name:'claimed_by',nullable:true},
+    draftId:{type:'uuid',name:'draft_id',nullable:true},
+    downloadLink:{type:String,name:'download_link',nullable:true},
+    archiveFileKey:{type:String,name:'archive_file_key',nullable:true},
+    errorCode:{type:String,name:'error_code',nullable:true},
+    errorMessage:{type:String,name:'error_message',nullable:true},
     idempotencyKey:{type:String,name:'idempotency_key'},state:{type:String},progress:{type:'jsonb'},
     episodeNumber:{type:'numeric',name:'episode_number'},selectedReleaseName:{type:String,name:'selected_release_name'},
     animeId:{type:Number,name:'anime_id'},
@@ -92,6 +97,68 @@ async function testClaims(db) {
   assert.deepEqual(batches.map(b => b.items.length), [2,2])
   assert.deepEqual(batches.flatMap(b => b.items.map(j => j.id)).sort(), batch.map(j => j.id).sort())
   console.log('PASS concurrent claims, renewal, expiry, locked rows, scheduling and mode isolation')
+
+  await jobRepo.clear()
+  const link = 'https://archive.invalid/?start=get_fixture'
+  const renders = []
+  const warnings = []
+  const events = []
+  let failPreviewWrite = false
+  Object.assign(service, {
+    logger:{warn:message => warnings.push(message)},
+    queueLiveStatus:async job=>job,
+    eventRepo:{create:e=>e,save:async e=>{
+      if(e.toState==='LINKED') throw Error('interrupted after receipt')
+      if(failPreviewWrite && e.toState==='DRAFT_QUEUED') throw Error('preview event offline')
+      events.push(e)
+    }},
+    channelDrafts:{createFromEpisode:async (_,episode,opts)=>{
+      assert.deepEqual(opts,{testLink:link})
+      renders.push(episode)
+      return {preview:'fixture',poster:{media_id:'poster'}}
+    }},
+    scoped:manager=>Object.assign(Object.create(service),{jobRepo:manager.getRepository(queue)}),
+  })
+  const live = await add(16,{state:'ARCHIVING'})
+  await assert.rejects(service.workerProgress(live.id,{
+    state:'LINKED',download_link:link,archive_file_key:'fixture',
+  }),/interrupted after receipt/)
+  const receipt = {state:'LINKED',downloadLink:link,archiveFileKey:'fixture'}
+  const sandbox = await add(17,{...receipt,idempotencyKey:'test:17'})
+  const legacy = await add(18,{...receipt,draftId:randomUUID()})
+  const published = await add(19,{...receipt,progress:{publication:{phase:'published'}}})
+  const read = row => jobRepo.findOneByOrFail({id:row.id})
+  assert.equal((await read(live)).state,'LINKED')
+  assert.deepEqual(renders,[])
+  const polls = await Promise.all(['alpha','beta','gamma'].map(name=>claim(name)))
+  assert.deepEqual(polls.flat(),[])
+  assert.deepEqual(renders,[16])
+  const ready = await read(live)
+  assert.equal(ready.state,'DRAFT_QUEUED')
+  assert.equal(ready.progress.publication.phase,'preview')
+  assert.equal((await read(sandbox)).state,'LINKED')
+  assert.deepEqual(await claim('test',true),[])
+  assert.equal((await read(sandbox)).state,'TEST_COMPLETED')
+  assert.equal((await read(sandbox)).progress.publication,undefined)
+  assert.deepEqual(await claim('again'),[])
+  assert.equal((await read(legacy)).state,'LINKED')
+  assert.equal((await read(published)).progress.publication.phase,'published')
+  assert.deepEqual(renders,[16,17])
+  assert.deepEqual(events.map(e=>e.toState),['DRAFT_QUEUED','TEST_COMPLETED'])
+  assert.deepEqual(warnings,[])
+  const interrupted = await add(20,receipt)
+  failPreviewWrite = true
+  assert.deepEqual(await claim('during-outage'),[])
+  assert.equal(warnings.length,1)
+  const rolledBack = await read(interrupted)
+  assert.equal(rolledBack.state,'LINKED')
+  assert.equal(rolledBack.downloadLink,link)
+  assert.equal(rolledBack.progress.publication,undefined)
+  failPreviewWrite = false
+  assert.deepEqual(await claim('after-outage'),[])
+  assert.equal((await read(interrupted)).state,'DRAFT_QUEUED')
+  assert.equal(events.filter(e=>e.jobId===interrupted.id).length,1)
+  console.log('PASS interrupted LINKED recovery, concurrent polls, protected drafts and test isolation')
 }
 const { AnimeComment } = require('../dist/entities/anime-comment.entity')
 const { AnimeCommentReport } = require('../dist/entities/anime-comment-report.entity')

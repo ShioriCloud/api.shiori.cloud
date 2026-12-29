@@ -21,7 +21,16 @@ function setup(state = 'ARCHIVING') {
   const service: AutomationService = Object.assign(
     Object.create(AutomationService.prototype),
     {
+      scoped: (): AutomationService => service,
       jobRepo: {
+        manager: {
+          transaction: (run: (manager: object) => unknown) =>
+            run({ getRepository: () => ({ findOne: () => ({ ...job }) }) }),
+        },
+        update: (_: unknown, patch: object) => {
+          Object.assign(job, patch);
+          return { affected: 1 };
+        },
         findOne: async () => ({ ...job }),
         save: async (j: object) => Object.assign(job, j),
       },

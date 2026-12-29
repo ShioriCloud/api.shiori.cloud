@@ -30,6 +30,12 @@ const settings = {
 function matches(value: unknown, filter: unknown): boolean {
   if (!(filter instanceof FindOperator)) return value === filter;
   switch (filter.type) {
+    case 'isNull':
+      return value == null;
+    case 'raw':
+      if (filter.getSql?.('progress').includes('publication'))
+        return !(value as AutomationJob['progress'])?.publication;
+      throw new Error('Unsupported raw filter');
     case 'in':
       return filter.value.includes(value);
     case 'like':
@@ -76,6 +82,14 @@ function fixture() {
     async transaction(run: (manager: object) => Promise<unknown>) {
       const held: string[] = [];
       const repo = {
+        findOne(opts: Parameters<typeof jobs.findOne>[0]) {
+          const row = jobs.find(opts).find((j) => !locked.has(j.id));
+          if (!row) return null;
+          locked.add(row.id);
+          held.push(row.id);
+          return row;
+        },
+        findOneBy: (where: { id: string }) => jobs.findOne({ where }),
         find(opts: {
           where: Record<string, unknown>[];
           lock: object;
@@ -156,7 +170,21 @@ function fixture() {
       animeRepo: { findOne: () => anime },
       profileRepo: { findOne: () => null },
       subRepo: subs,
-      jobRepo: { ...jobs, manager: jobManager, createQueryBuilder: paired },
+      scoped: (): AutomationService => api,
+      jobRepo: {
+        ...jobs,
+        manager: jobManager,
+        createQueryBuilder: paired,
+        update(
+          where: { id: string; state: string },
+          patch: Partial<AutomationJob>,
+        ) {
+          const job = jobs.findOne({ where });
+          if (!job) return { affected: 0 };
+          jobs.save({ ...job, ...patch });
+          return { affected: 1 };
+        },
+      },
       eventRepo: { create: (e: unknown) => e, save: events },
       channelDrafts: { createFromEpisode: render },
       logger: { warn: jest.fn() },
@@ -376,29 +404,89 @@ it('returns a contested job to exactly one worker', async () => {
   expect(f.jobs.rows.get(items[0].id)?.claimedBy).toBe(owner);
 });
 
-describe('known recovery gaps (change expectations when fixing)', () => {
-  it('cannot reclaim or admin-retry LINKED after interruption before rendering', async () => {
+describe('durable archive receipts', () => {
+  it.each([false, true])(
+    'recovers once on concurrent polls without re-upload (test=%s)',
+    async (test) => {
+      const f = fixture();
+      if (test) await f.bot.ingestTest(post);
+      else await f.bot.ingestSubtitle(post);
+      const [job] = (await f.claim(test)).items;
+      const linked = await f.archive(job.id, test);
+      f.events.mockRejectedValueOnce(new Error('event store offline'));
+      await expect(linked()).rejects.toThrow('event store offline');
+      expect(f.jobs.rows.get(job.id)).toMatchObject({
+        state: 'LINKED',
+        downloadLink: link,
+      });
+      await f.claim(!test);
+      expect(f.render).not.toHaveBeenCalled();
+      const results = await Promise.all([
+        f.claim(test, 'first'),
+        f.claim(test, 'second'),
+      ]);
+      expect(results.flatMap((r) => r.items)).toEqual([]);
+      expect((await f.claim(test)).items).toEqual([]);
+      const saved = f.jobs.rows.get(job.id)!;
+      expect(saved).toMatchObject({
+        state: test ? 'TEST_COMPLETED' : 'DRAFT_QUEUED',
+        downloadLink: link,
+        archiveFileKey: 'fixture',
+        draftId: null,
+      });
+      if (test) {
+        expect(saved.progress.test_preview).toBe('Series 03');
+        expect(saved.progress.publication).toBeUndefined();
+      } else {
+        expect(saved.progress.publication).toMatchObject({ phase: 'preview' });
+      }
+      expect(f.render).toHaveBeenCalledWith('series', 3, { testLink: link });
+      expect(f.upload).toHaveBeenCalledTimes(1);
+      expect(f.render).toHaveBeenCalledTimes(1);
+      expect(f.notify).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a conflicting receipt and allows manual recovery from the stored link', async () => {
     const f = fixture();
     await f.bot.ingestSubtitle(post);
     const [job] = (await f.claim()).items;
     const linked = await f.archive(job.id);
-    f.events.mockRejectedValueOnce(new Error('event store offline'));
-    await expect(linked()).rejects.toThrow('event store offline');
-    expect(f.jobs.rows.get(job.id)).toMatchObject({
-      state: 'LINKED',
-      downloadLink: link,
-    });
-    expect(f.render).not.toHaveBeenCalled();
-    expect((await f.claim()).items).toHaveLength(0);
-    await expect(f.api.retryJob(job.id)).rejects.toThrow('not retryable');
-    // A still-running worker with the original receipt can replay it.
-    await expect(linked()).resolves.toMatchObject({
-      job: { state: 'DRAFT_QUEUED' },
+    f.events.mockRejectedValueOnce(new Error('offline'));
+    await expect(linked()).rejects.toThrow('offline');
+    await expect(
+      f.bot.progress(job.id, { state: 'LINKED', download_link: 'different' }),
+    ).rejects.toThrow('receipt mismatch');
+    await expect(f.api.retryJob(job.id)).resolves.toMatchObject({
+      state: 'DRAFT_QUEUED',
+      download_link: link,
     });
     expect(f.upload).toHaveBeenCalledTimes(1);
-    expect(f.render).toHaveBeenCalledTimes(1);
   });
 
+  it('quarantines a mismatched archive key instead of restarting processing', async () => {
+    const f = fixture();
+    await f.bot.ingestSubtitle(post);
+    const [job] = (await f.claim()).items;
+    await f.archive(job.id);
+    await f.bot.progress(job.id, {
+      state: 'LINKED',
+      download_link: link,
+      archive_file_key: 'wrong',
+    });
+    expect(f.jobs.rows.get(job.id)).toMatchObject({
+      state: 'NEEDS_REVIEW',
+      errorCode: 'archive_receipt_invalid',
+    });
+    await expect(f.api.retryJob(job.id)).rejects.toThrow(
+      'Verify archive receipt',
+    );
+    expect(f.render).not.toHaveBeenCalled();
+    expect(f.upload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('known recovery gaps (change expectations when fixing)', () => {
   it('redelivery can restart a cancelled job', async () => {
     const f = fixture();
     await f.bot.ingestSubtitle(post);

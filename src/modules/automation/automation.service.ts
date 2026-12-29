@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Like, Not, Raw, Repository } from 'typeorm';
+import { In, IsNull, Like, Not, Raw, Repository } from 'typeorm';
 import {
   Anime,
   AnimeAutomationConfig,
@@ -727,7 +727,21 @@ export class AutomationService {
     job.state = toState;
     if (opts.patch) Object.assign(job, opts.patch);
     job.updatedAt = new Date();
-    const saved = await this.jobRepo.save(job);
+    // Persist the receipt before the event and rendering. Concurrent reports
+    // must not overwrite a receipt or a preview that already won the race.
+    let saved: AutomationJob;
+    if (toState === 'LINKED') {
+      if (from === 'LINKED') throw new BadRequestException('Archive receipt already stored');
+      const write = await this.jobRepo.update(
+        { id, state: from },
+        // TypeORM's deep update type cannot represent opaque JSON columns.
+        { ...opts.patch, state: toState, updatedAt: job.updatedAt } as Parameters<Repository<AutomationJob>['update']>[1],
+      );
+      if (!write.affected) throw new BadRequestException('Archive state changed');
+      saved = job;
+    } else {
+      saved = await this.jobRepo.save(job);
+    }
     await this.eventRepo.save(
       this.eventRepo.create({
         jobId: job.id,
@@ -738,6 +752,7 @@ export class AutomationService {
       }),
     );
     const skipLive =
+      toState === 'LINKED' ||
       Boolean(job.progress?.publication) ||
       opts.skipAdminNotify ||
       (from === 'WAITING_FOR_RELEASE' && toState === 'SEARCHING') ||
@@ -782,6 +797,10 @@ export class AutomationService {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
     if(job.progress?.publication)throw new BadRequestException('Use review actions');
+    if (job.state === 'LINKED') return this.finishLinked(isTest(job), id);
+    if (job.errorCode === 'archive_receipt_invalid') {
+      throw new BadRequestException('Verify archive receipt before retrying');
+    }
     // Recover older jobs left awaiting approval without a usable draft.
     if (job.state === 'AWAITING_APPROVAL' && !job.draftId && job.downloadLink) {
       await this.transitionJob(id, 'NEEDS_REVIEW', {
@@ -1831,6 +1850,14 @@ export class AutomationService {
     const started = new Date();
     const staleBefore = new Date(started.getTime() - 30 * 60 * 1000);
 
+    // Repair one interrupted receipt per poll, even when the runnable queue
+    // is empty. Never return LINKED to the worker or re-enter the upload path.
+    try {
+      await this.finishLinked(testMode);
+    } catch (error) {
+      this.logger.warn(`LINKED recovery deferred: ${error instanceof Error ? error.name : 'error'}`);
+    }
+
     // Apply the schedule before LIMIT so sleeping jobs cannot starve the queue.
     const idempotencyKey = testMode ? Like('test:%') : Not(Like('test:%'));
     // The owner polls again between steps. A request already in flight must
@@ -1939,6 +1966,13 @@ export class AutomationService {
       throw new BadRequestException('Test preview requires an archive link');
     }
     if (isTest(job) !== (body.test_mode === true)) throw new BadRequestException('Worker mode mismatch');
+    if (job.state === 'LINKED') {
+      if (body.state !== 'LINKED' || body.download_link !== job.downloadLink ||
+          (body.archive_file_key != null && body.archive_file_key !== job.archiveFileKey)) {
+        throw new BadRequestException('Archive receipt mismatch');
+      }
+      return { ok: true as const, job: await this.finishLinked(isTest(job), id) };
+    }
     const patch: Partial<AutomationJob> = {};
     if (body.progress) {
       if (typeof body.progress !== 'object' || Array.isArray(body.progress) ||
@@ -1996,10 +2030,50 @@ export class AutomationService {
       }
     }
 
-    if (body.state === 'LINKED' && body.download_link) {
-      result = await this.queueLinkedDraft(job, body.download_link);
+    if (body.state === 'LINKED') {
+      result = await this.finishLinked(isTest(job), id);
     }
     return { ok: true as const, job: result };
+  }
+
+  private async finishLinked(testMode: boolean, id: string): Promise<ReturnType<AutomationService['toJobDto']>>;
+  private async finishLinked(testMode: boolean): Promise<ReturnType<AutomationService['toJobDto']> | null>;
+  private async finishLinked(testMode: boolean, id?: string) {
+    return this.jobRepo.manager.transaction(async manager => {
+      const repo = manager.getRepository(this.jobRepo.target);
+      const job = await repo.findOne({
+        where: {
+          ...(id ? { id } : {}),
+          state: 'LINKED',
+          idempotencyKey: testMode ? Like('test:%') : Not(Like('test:%')),
+          draftId: IsNull(),
+          progress: Raw(alias => `(${alias} ->> 'publication') IS NULL`),
+        },
+        order: { updatedAt: 'ASC', id: 'ASC' },
+        lock: { mode: 'pessimistic_write', ...(id ? {} : { onLocked: 'skip_locked' as const }) },
+      });
+      if (!job) {
+        if (!id) return null;
+        const latest = await repo.findOneBy({ id });
+        if (latest && isTest(latest) === testMode &&
+            (latest.state === 'TEST_COMPLETED' || latest.progress?.publication)) {
+          return this.toJobDto(latest);
+        }
+        throw new BadRequestException('Archive state changed');
+      }
+      const service = this.scoped(manager);
+      const link = job.downloadLink?.trim();
+      if (!link || (!testMode && (!job.archiveFileKey || !link.endsWith('get_' + job.archiveFileKey)))) {
+        return service.transitionJob(job.id, 'NEEDS_REVIEW', {
+          message: 'Archive receipt missing or inconsistent',
+          patch: { errorCode: 'archive_receipt_invalid', errorMessage: 'Verify archive link and key' },
+        });
+      }
+      // Refresh the existing status card under the same lock. Saving it from
+      // the original worker request could overwrite a concurrently built preview.
+      if (!testMode) await service.queueLiveStatus(job, {});
+      return service.queueLinkedDraft(job, link);
+    });
   }
 
   private async queueLinkedDraft(job: AutomationJob, link: string) {
@@ -2022,7 +2096,9 @@ export class AutomationService {
       if(!rendered.preview || !rendered.poster?.media_id)throw new Error(rendered.reason==='test_preview'?'missing_channel_poster':rendered.reason||'missing_preview');
       const latest=await this.jobRepo.findOne({where:{id}});
       if(!latest?.archiveFileKey || !link.endsWith('get_'+latest.archiveFileKey))throw new Error('archive_key_mismatch');
-      return await this.transitionJob(id,'DRAFT_QUEUED',{
+      // A failed state/event write must roll back to the stored receipt, not
+      // be classified as a template failure.
+      return this.transitionJob(id,'DRAFT_QUEUED',{
         message:'در صف پیش‌نمایش خصوصی',
         patch:{draftId:null,downloadLink:link,errorCode:null,errorMessage:null,
           progress:{...latest.progress,publication:{id:randomUUID(),phase:'preview',caption:rendered.preview,poster:rendered.poster}}},
