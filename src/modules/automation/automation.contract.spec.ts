@@ -486,15 +486,59 @@ describe('durable archive receipts', () => {
   });
 });
 
-describe('known recovery gaps (change expectations when fixing)', () => {
-  it('redelivery can restart a cancelled job', async () => {
+describe('subtitle redelivery', () => {
+  it.each(['CANCELLED', 'FAILED'] as const)(
+    'preserves %s until an explicit retry',
+    async (state) => {
+      const f = fixture();
+      await f.bot.ingestSubtitle(post);
+      const [job] = (await f.claim()).items;
+      if (state === 'CANCELLED') await f.api.cancelJob(job.id);
+      else
+        await f.bot.progress(job.id, {
+          state,
+          error_code: 'fixture_failure',
+          error_message: 'original error',
+        });
+      const saved = structuredClone(f.jobs.rows.get(job.id));
+      const eventCount = f.events.mock.calls.length;
+      for (const result of await Promise.all([
+        f.bot.ingestSubtitle(post),
+        f.bot.ingestSubtitle(post),
+      ])) {
+        expect(result).toMatchObject({
+          duplicate: true,
+          job: { id: job.id, state },
+        });
+        expect(result).not.toHaveProperty('restarted');
+      }
+      expect(f.jobs.rows.size).toBe(1);
+      expect(f.subs.rows.size).toBe(1);
+      expect(f.jobs.rows.get(job.id)).toEqual(saved);
+      expect(f.events).toHaveBeenCalledTimes(eventCount);
+      expect((await f.claim()).items).toHaveLength(0);
+      await expect(f.api.retryJob(job.id)).resolves.toMatchObject({
+        id: job.id,
+        state: 'ELIGIBLE',
+      });
+      expect((await f.claim()).items).toMatchObject([{ id: job.id }]);
+    },
+  );
+
+  it('does not reassign an unrelated job when the original job is absent', async () => {
     const f = fixture();
     await f.bot.ingestSubtitle(post);
     const [job] = (await f.claim()).items;
-    await f.api.cancelJob(job.id);
-    expect(f.jobs.rows.get(job.id)?.state).toBe('CANCELLED');
+    const other = {
+      ...f.jobs.rows.get(job.id)!,
+      subtitleSubmissionId: 'different',
+      state: 'FAILED' as const,
+    };
+    f.jobs.save(other);
     await expect(f.bot.ingestSubtitle(post)).resolves.toMatchObject({
-      job: { id: job.id, state: 'ELIGIBLE' },
+      duplicate: true,
+      job: null,
     });
+    expect([...f.jobs.rows.values()]).toEqual([other]);
   });
 });

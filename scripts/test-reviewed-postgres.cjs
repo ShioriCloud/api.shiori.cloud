@@ -7,10 +7,25 @@ const { randomUUID } = require('node:crypto')
 const { execFileSync } = require('node:child_process')
 const { DataSource, EntitySchema } = require('typeorm')
 const { AutomationService } = require('../dist/modules/automation/automation.service')
+const { SubtitleSubmission } = require('../dist/entities/subtitle-submission.entity')
+const submissions = new EntitySchema({
+  name:'SubtitleSubmission',target:SubtitleSubmission,columns:{
+    id:{type:'uuid',primary:true,generated:'uuid'},
+    telegramChatId:{type:String,name:'telegram_chat_id'},
+    telegramMessageId:{type:String,name:'telegram_message_id'},
+    telegramFileId:{type:String,name:'telegram_file_id'},
+    originalFileName:{type:String,name:'original_file_name'},
+    extractedMeta:{type:'jsonb',name:'extracted_meta'},
+    animeId:{type:Number,name:'anime_id'},episodeNumber:{type:Number,name:'episode_number'},
+    matchNote:{type:String,nullable:true},status:{type:String},
+  },
+})
 const title = new EntitySchema({name:'Title',columns:{id:{type:Number,primary:true},title:{type:String}}})
 const queue = new EntitySchema({
   name:'Queue',columns:{
     id:{type:'uuid',primary:true},updatedAt:{type:Date,name:'updated_at'},
+    createdAt:{type:Date,name:'created_at',createDate:true},
+    subtitleSubmissionId:{type:'uuid',name:'subtitle_submission_id',nullable:true},
     claimedAt:{type:'timestamptz',name:'claimed_at',nullable:true},
     claimedBy:{type:String,name:'claimed_by',nullable:true},
     draftId:{type:'uuid',name:'draft_id',nullable:true},
@@ -160,6 +175,50 @@ async function testClaims(db) {
   assert.equal(events.filter(e=>e.jobId===interrupted.id).length,1)
   console.log('PASS interrupted LINKED recovery, concurrent polls, protected drafts and test isolation')
 }
+async function testRedelivery(db) {
+  const jobRepo = db.getRepository(queue)
+  const subRepo = db.getRepository(SubtitleSubmission)
+  const service = Object.assign(Object.create(AutomationService.prototype),{jobRepo,subRepo})
+  for (const [index,state] of ['CANCELLED','FAILED'].entries()) {
+    const episode = index + 1
+    const original = await subRepo.save({
+      animeId:1, episodeNumber:episode, telegramChatId:'fixture',telegramMessageId:String(episode),
+      telegramFileId:'file',originalFileName:'Series.ass',status:'matched',
+      extractedMeta:{file_unique_id:'stable'},
+    })
+    const job = await jobRepo.save({
+      id:randomUUID(),animeId:1,episodeNumber:episode,subtitleSubmissionId:original.id,
+      selectedReleaseName:'fixture',idempotencyKey:'sub:'+original.id,updatedAt:new Date(1),
+      state,progress:{checkpoint:42},errorMessage:'unchanged',
+    })
+    const read = () => jobRepo.findOneByOrFail({id:job.id})
+    const before = await read()
+    const count = await jobRepo.count()
+    const body = {
+      anime_id:'1',episode_number:episode,original_file_name:'Series.ass',
+      telegram_chat_id:'fixture',telegram_message_id:episode,telegram_file_id:'file',
+    }
+    for (const post of [
+      body,
+      {...body,telegram_message_id:episode+10},
+      {...body,telegram_message_id:episode+20,telegram_file_id:'rotated',extracted_meta:{file_unique_id:'stable'}},
+    ]) {
+      for (let i=0;i<2;i++) {
+        const result = await service.ingestSubtitleSubmission(post)
+        assert.equal(result.duplicate,true)
+        assert.equal(result.job.id,job.id)
+        assert.equal(result.job.state,state)
+      }
+    }
+    const revision = {...original,id:randomUUID(),telegramFileId:'corrected',extractedMeta:{}}
+    assert.equal(await service.findPairedJob(revision),null)
+    assert.equal(await service.findPairedJob({...revision,originalFileName:'Series.zip'}),null)
+    assert.equal(await service.findPairedJob({...original,extractedMeta:{test_mode:true}}),null)
+    assert.equal(await jobRepo.count(),count)
+    assert.deepEqual(await read(),before)
+  }
+  console.log('PASS terminal redelivery, reposted files, paired receipts, corrected revisions and mode isolation')
+}
 const { AnimeComment } = require('../dist/entities/anime-comment.entity')
 const { AnimeCommentReport } = require('../dist/entities/anime-comment-report.entity')
 const { BootQuote } = require('../dist/entities/boot-quote.entity')
@@ -228,11 +287,12 @@ async function run() {
     db = await new DataSource({
       type:'postgres',host:'127.0.0.1',port,username:'postgres',password,database:'postgres',
       uuidExtension:'pgcrypto', installExtensions:false,
-      entities:[AnimeComment,AnimeCommentReport,BootQuote,title,queue], synchronize:true,
+      entities:[AnimeComment,AnimeCommentReport,BootQuote,title,queue,submissions], synchronize:true,
       extra:{statement_timeout:5000},
     }).initialize()
     await testQueue(db)
     await testClaims(db)
+    await testRedelivery(db)
     await test(db)
   } finally {
     if (db) await db.destroy()
