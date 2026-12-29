@@ -116,6 +116,9 @@ export class AutomationJob {
   @Column({ type: 'text', name: 'claimed_by', nullable: true })
   claimedBy: string | null;
 
+  @Column({ type: 'uuid', name: 'claim_id', nullable: true })
+  claimId: string | null;
+
   @CreateDateColumn({ type: 'timestamptz', name: 'created_at' })
   createdAt: Date;
 

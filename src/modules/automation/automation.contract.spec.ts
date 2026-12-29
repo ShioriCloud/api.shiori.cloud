@@ -113,10 +113,7 @@ function fixture() {
           }
           return rows;
         },
-        update(
-          where: { id: FindOperator<string> },
-          patch: Partial<AutomationJob>,
-        ) {
+        update(where: { id: string }, patch: Partial<AutomationJob>) {
           for (const row of jobs.find({ where })) {
             expect(held).toContain(row.id);
             jobs.save({ ...row, ...patch });
@@ -223,12 +220,13 @@ function fixture() {
     },
   ) as ProductionReviewService;
   const claim = (test = false, worker = 'local') =>
-    bot.claim(worker, undefined, '3', String(test));
+    bot.claim(worker, undefined, '3', String(test), '1');
   const upload = jest.fn(() => ({
     archive_file_key: 'fixture',
     download_link: link,
   }));
   async function archive(id: string, test = false) {
+    const lease = { worker_id: 'local', claim_id: jobs.rows.get(id)!.claimId! };
     const steps: AutomationJobState[] = [
       'SEARCHING',
       'DOWNLOAD_QUEUED',
@@ -240,10 +238,11 @@ function fixture() {
       'ARCHIVING',
     ];
     for (const state of steps)
-      await bot.progress(id, { state, test_mode: test });
+      await bot.progress(id, { ...lease, state, test_mode: test });
     const receipt = upload();
     return () =>
       bot.progress(id, {
+        ...lease,
         state: 'LINKED',
         ...receipt,
         test_mode: test,
@@ -284,7 +283,7 @@ it('replays a lost intake response and delivers exactly one private preview', as
     job: { state: 'DRAFT_QUEUED', draft_id: null },
   });
   // Simulate a lost LINKED acknowledgement, then replay the same worker request.
-  await expect(linked()).rejects.toThrow('Publication is server managed');
+  await expect(linked()).rejects.toThrow('Worker lease lost');
   const { item } = await f.review.claim('reviewer');
   expect(item).toMatchObject({
     phase: 'preview',
@@ -404,6 +403,63 @@ it('returns a contested job to exactly one worker', async () => {
   expect(f.jobs.rows.get(items[0].id)?.claimedBy).toBe(owner);
 });
 
+describe('worker lease contract', () => {
+  it('requires the current owner, generation and mode for both routes', async () => {
+    const f = fixture();
+    await f.bot.ingestSubtitle(post);
+    expect(() => f.bot.claim('old')).toThrow('Lease-aware worker required');
+    const [job] = (await f.claim()).items;
+    const current = {
+      worker_id: 'local',
+      claim_id: job.claim_id!,
+      test_mode: false,
+    };
+    const before = structuredClone(f.jobs.rows.get(job.id));
+    const events = f.events.mock.calls.length;
+    for (const bad of [
+      {},
+      { ...current, worker_id: 'other' },
+      { ...current, claim_id: 'old' },
+      { ...current, test_mode: true },
+    ]) {
+      await expect(
+        f.bot.heartbeat(job.id, { ...bad, release: true }),
+      ).rejects.toThrow();
+      await expect(
+        f.bot.progress(job.id, { ...bad, state: 'FAILED' }),
+      ).rejects.toThrow();
+    }
+    expect(f.jobs.rows.get(job.id)).toEqual(before);
+    expect(f.events).toHaveBeenCalledTimes(events);
+    await f.bot.heartbeat(job.id, current);
+    const result = await f.bot.progress(job.id, {
+      ...current,
+      state: 'SEARCHING',
+    });
+    expect(result.job.state).toBe('SEARCHING');
+    expect(result.job).not.toHaveProperty('claim_id');
+    await f.bot.heartbeat(job.id, { ...current, release: true });
+    await expect(f.bot.progress(job.id, current)).rejects.toMatchObject({
+      status: 409,
+    });
+  });
+
+  it('prevents a delayed upload receipt after cancellation and manual retry', async () => {
+    const f = fixture();
+    await f.bot.ingestTest(post);
+    const [job] = (await f.claim(true)).items;
+    const linked = await f.archive(job.id, true);
+    await f.api.cancelJob(job.id);
+    await f.api.retryJob(job.id);
+    const [next] = (await f.claim(true)).items;
+    expect(next.claim_id).not.toBe(job.claim_id);
+    await expect(linked()).rejects.toMatchObject({ status: 409 });
+    expect(f.jobs.rows.get(job.id)?.state).toBe('ELIGIBLE');
+    expect(f.render).not.toHaveBeenCalled();
+    expect(f.upload).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('durable archive receipts', () => {
   it.each([false, true])(
     'recovers once on concurrent polls without re-upload (test=%s)',
@@ -456,7 +512,7 @@ describe('durable archive receipts', () => {
     await expect(linked()).rejects.toThrow('offline');
     await expect(
       f.bot.progress(job.id, { state: 'LINKED', download_link: 'different' }),
-    ).rejects.toThrow('receipt mismatch');
+    ).rejects.toThrow('Worker lease lost');
     await expect(f.api.retryJob(job.id)).resolves.toMatchObject({
       state: 'DRAFT_QUEUED',
       download_link: link,
@@ -470,6 +526,8 @@ describe('durable archive receipts', () => {
     const [job] = (await f.claim()).items;
     await f.archive(job.id);
     await f.bot.progress(job.id, {
+      worker_id: 'local',
+      claim_id: job.claim_id!,
       state: 'LINKED',
       download_link: link,
       archive_file_key: 'wrong',
@@ -496,6 +554,8 @@ describe('subtitle redelivery', () => {
       if (state === 'CANCELLED') await f.api.cancelJob(job.id);
       else
         await f.bot.progress(job.id, {
+          worker_id: 'local',
+          claim_id: job.claim_id!,
           state,
           error_code: 'fixture_failure',
           error_message: 'original error',

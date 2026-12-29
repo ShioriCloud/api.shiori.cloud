@@ -28,6 +28,7 @@ const queue = new EntitySchema({
     subtitleSubmissionId:{type:'uuid',name:'subtitle_submission_id',nullable:true},
     claimedAt:{type:'timestamptz',name:'claimed_at',nullable:true},
     claimedBy:{type:String,name:'claimed_by',nullable:true},
+    claimId:{type:'uuid',name:'claim_id',nullable:true},
     draftId:{type:'uuid',name:'draft_id',nullable:true},
     downloadLink:{type:String,name:'download_link',nullable:true},
     archiveFileKey:{type:String,name:'archive_file_key',nullable:true},
@@ -65,9 +66,17 @@ async function testQueue(db) {
   console.log('PASS queue search before pagination, scope, literals, mode and offset')
 }
 async function testClaims(db) {
+  await db.transaction(async manager => {
+    await manager.query('CREATE TEMP TABLE automation_jobs (id uuid) ON COMMIT DROP')
+    const upgrade = fs.readFileSync(path.join(__dirname,'sql/automation_claim_id.sql'),'utf8')
+    await manager.query(upgrade)
+    await manager.query(upgrade)
+    await manager.query('SELECT claim_id FROM pg_temp.automation_jobs')
+  })
   const jobRepo = db.getRepository(queue)
   const service = Object.assign(Object.create(AutomationService.prototype), {
     jobRepo, profileRepo: { findOne: async () => null },
+    scoped:manager=>Object.assign(Object.create(service),{jobRepo:manager.getRepository(queue)}),
   })
   const claim = async (worker, test = false) => (await service.claimJobs(worker, 1, test)).items
   const add = (n, fields = {}) => jobRepo.save({
@@ -84,9 +93,47 @@ async function testClaims(db) {
   assert.equal(winners[0].anime_title, 'Newest')
   assert.equal((await jobRepo.findOneByOrFail({id:first.id})).claimedBy, owner)
   assert.deepEqual(await claim('outsider'), [])
-  assert.equal((await claim(owner))[0].id, first.id)
+  const credentials = item => ({worker_id:item.claimed_by,claim_id:item.claim_id,test_mode:item.test_mode})
+  const original = credentials(winners[0])
+  assert.deepEqual(await claim(owner),[])
+  await service.heartbeat(first.id,{...original,release:true})
+  const [next] = await claim(owner)
+  assert.equal(next.id, first.id)
+  assert.notEqual(next.claim_id,original.claim_id)
+  await assert.rejects(service.workerProgress(first.id,original),{status:409})
+  await jobRepo.update(first.id,{claimedAt:new Date(Date.now()-29*60000)})
+  await service.heartbeat(first.id,credentials(next))
+  assert.ok(Date.now()-(await jobRepo.findOneByOrFail({id:first.id})).claimedAt.getTime()<60000)
   await jobRepo.update(first.id,{claimedAt:new Date(Date.now()-31*60000)})
-  assert.equal((await claim('replacement'))[0].id, first.id)
+  await assert.rejects(service.heartbeat(first.id,credentials(next)),{status:409})
+  const [replacement] = await claim('replacement')
+  assert.equal(replacement.id, first.id)
+  const snapshot = await jobRepo.findOneByOrFail({id:first.id})
+  const stale = credentials(next)
+  await assert.rejects(service.workerProgress(first.id,{...stale,state:'FAILED'}),{status:409})
+  await assert.rejects(service.workerProgress(first.id,{...stale,progress:{stale:true}}),{status:409})
+  await assert.rejects(service.heartbeat(first.id,{...stale,release:true}),{status:409})
+  assert.deepEqual(await jobRepo.findOneByOrFail({id:first.id}),snapshot)
+  // The old request must recheck the lease after waiting on another connection.
+  const runner = db.createQueryRunner()
+  await runner.connect()
+  await runner.startTransaction()
+  const renewed = randomUUID()
+  try {
+    await runner.manager.getRepository(queue).update(first.id,{claimId:renewed})
+    const late = assert.rejects(service.workerProgress(first.id,{
+      ...credentials(replacement),progress:{late:true},
+    }),{status:409})
+    await runner.commitTransaction()
+    await late
+    replacement.claim_id = renewed
+  } finally {
+    if (runner.isTransactionActive) await runner.rollbackTransaction()
+    await runner.release()
+  }
+  assert.deepEqual((await jobRepo.findOneByOrFail({id:first.id})).progress,{})
+  await service.workerProgress(first.id,{...credentials(replacement),progress:{resumed:true}})
+  assert.equal((await jobRepo.findOneByOrFail({id:first.id})).progress.resumed,true)
 
   // Hold a lock on the oldest available job using a separate connection.
   // Active leases and sleeping releases must not consume the one available slot.
@@ -135,7 +182,9 @@ async function testClaims(db) {
     scoped:manager=>Object.assign(Object.create(service),{jobRepo:manager.getRepository(queue)}),
   })
   const live = await add(16,{state:'ARCHIVING'})
+  const [archiver] = await claim('archiver')
   await assert.rejects(service.workerProgress(live.id,{
+    ...credentials(archiver),
     state:'LINKED',download_link:link,archive_file_key:'fixture',
   }),/interrupted after receipt/)
   const receipt = {state:'LINKED',downloadLink:link,archiveFileKey:'fixture'}
