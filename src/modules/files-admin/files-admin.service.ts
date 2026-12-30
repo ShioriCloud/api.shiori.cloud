@@ -169,6 +169,12 @@ export type FilesDownloadOverview = {
   leaderboards: Record<DownloadLeaderboardKey, DownloadLeaderboardEntry[]>;
 };
 
+export type LinkedAnimeRef = {
+  id: string;
+  title: string | null;
+  slug: string | null;
+};
+
 export type FilePackRow = {
   id: string;
   slug: string;
@@ -177,7 +183,35 @@ export type FilePackRow = {
   is_active: boolean;
   created_at: string | null;
   file_count: number;
+  inactive_file_count: number;
+  missing_file_count: number;
+  linked_animes: LinkedAnimeRef[];
 };
+
+/** Lowercase, latin letters/digits/hyphen only (same rules as the dashboard slug input). */
+export function normalizeFilePackSlug(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .replace(/^pack_/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+}
+
+/** Extract a pack slug from a pasted bot link (?start=pack_slug) or pack_slug. */
+export function extractPackSlugFromSearch(value: string): string | null {
+  const raw = String(value ?? '').trim();
+  const m =
+    raw.match(/[?&]start=pack_([^&\s#]+)/i) ?? raw.match(/^pack_([^\s]+)$/i);
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]).toLowerCase();
+  } catch {
+    return m[1].toLowerCase();
+  }
+}
 
 export type FilePackItemRow = {
   pack_id: string;
@@ -185,6 +219,11 @@ export type FilePackItemRow = {
   sort_order: number;
   created_at: string | null;
   file_name?: string | null;
+  file_size?: number | null;
+  is_active?: boolean | null;
+  downloads?: number | null;
+  type?: string | null;
+  missing?: boolean;
 };
 
 export type BotFileListItemRow = FileDownloadStatRow & {
@@ -2296,88 +2335,210 @@ export class FilesAdminService {
     return rows.map((f) => this.mapPicker(f));
   }
 
-  async listPacks(): Promise<FilePackRow[]> {
+  private async packItemStats(
+    ids: string[],
+  ): Promise<
+    Map<string, { total: number; inactive: number; missing: number }>
+  > {
+    const map = new Map<
+      string,
+      { total: number; inactive: number; missing: number }
+    >();
+    if (ids.length === 0) return map;
+    const rows = await this.packItemsRepo
+      .createQueryBuilder('i')
+      .leftJoin('i.file', 'f')
+      .select('i.packId', 'pack_id')
+      .addSelect('COUNT(*)', 'total')
+      .addSelect(
+        'SUM(CASE WHEN f.key IS NOT NULL AND f.is_active = false THEN 1 ELSE 0 END)',
+        'inactive',
+      )
+      .addSelect('SUM(CASE WHEN f.key IS NULL THEN 1 ELSE 0 END)', 'missing')
+      .where('i.packId IN (:...ids)', { ids })
+      .groupBy('i.packId')
+      .getRawMany<{
+        pack_id: string;
+        total: string;
+        inactive: string;
+        missing: string;
+      }>();
+    for (const row of rows) {
+      map.set(String(row.pack_id), {
+        total: Number(row.total) || 0,
+        inactive: Number(row.inactive) || 0,
+        missing: Number(row.missing) || 0,
+      });
+    }
+    return map;
+  }
+
+  /** Anime whose episode_pack_link points at pack_<slug>. One query for all packs. */
+  private async linkedAnimesBySlug(
+    slugs: string[],
+  ): Promise<Map<string, LinkedAnimeRef[]>> {
+    const map = new Map<string, LinkedAnimeRef[]>();
+    const wanted = new Set(slugs.map((x) => x.toLowerCase()));
+    if (wanted.size === 0) return map;
+    const animes = await this.animeRepo
+      .createQueryBuilder('a')
+      .select(['a.id', 'a.title', 'a.slug', 'a.episodePackLink'])
+      .where('a.episode_pack_link IS NOT NULL')
+      .andWhere("a.episode_pack_link ILIKE '%pack_%'")
+      .getMany();
+    for (const anime of animes) {
+      const link = String(anime.episodePackLink ?? '');
+      const re = /pack_([A-Za-z0-9_-]+)/g;
+      const seen = new Set<string>();
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(link))) {
+        const slug = m[1].toLowerCase().replace(/-+$/, '');
+        if (!wanted.has(slug) || seen.has(slug)) continue;
+        seen.add(slug);
+        const list = map.get(slug) ?? [];
+        list.push({
+          id: String(anime.id),
+          title: anime.title ?? null,
+          slug: anime.slug ?? null,
+        });
+        map.set(slug, list);
+      }
+    }
+    return map;
+  }
+
+  private async toPackRows(packs: FilePack[]): Promise<FilePackRow[]> {
+    if (packs.length === 0) return [];
+    const [stats, linked] = await Promise.all([
+      this.packItemStats(packs.map((p) => p.id)),
+      this.linkedAnimesBySlug(packs.map((p) => p.slug)),
+    ]);
+    return packs.map((pack) => {
+      const st = stats.get(pack.id);
+      return {
+        id: pack.id,
+        slug: pack.slug,
+        title: pack.title,
+        description: pack.description,
+        is_active: pack.isActive !== false,
+        created_at: pack.createdAt?.toISOString?.() ?? null,
+        file_count: st?.total ?? 0,
+        inactive_file_count: st?.inactive ?? 0,
+        missing_file_count: st?.missing ?? 0,
+        linked_animes: linked.get(pack.slug.toLowerCase()) ?? [],
+      };
+    });
+  }
+
+  async listPacks(query: { search?: string } = {}): Promise<FilePackRow[]> {
     const packs = await this.packsRepo.find({
       order: { createdAt: 'DESC' },
     });
-
-    if (packs.length === 0) return [];
-
-    const counts = await this.packItemsRepo
-      .createQueryBuilder('i')
-      .select('i.packId', 'pack_id')
-      .addSelect('COUNT(*)', 'file_count')
-      .where('i.packId IN (:...ids)', { ids: packs.map((p) => p.id) })
-      .groupBy('i.packId')
-      .getRawMany<{ pack_id: string; file_count: string }>();
-
-    const countMap = new Map(
-      counts.map((row) => [String(row.pack_id), Number(row.file_count) || 0]),
+    const rows = await this.toPackRows(packs);
+    const term = String(query.search ?? '')
+      .trim()
+      .toLowerCase();
+    if (!term) return rows;
+    const linkSlug = extractPackSlugFromSearch(term);
+    if (linkSlug) return rows.filter((r) => r.slug.toLowerCase() === linkSlug);
+    return rows.filter(
+      (r) =>
+        r.slug.toLowerCase().includes(term) ||
+        String(r.title ?? '')
+          .toLowerCase()
+          .includes(term) ||
+        r.linked_animes.some((a) =>
+          String(a.title ?? '')
+            .toLowerCase()
+            .includes(term),
+        ),
     );
-
-    return packs.map((pack) => ({
-      id: pack.id,
-      slug: pack.slug,
-      title: pack.title,
-      description: pack.description,
-      is_active: pack.isActive !== false,
-      created_at: pack.createdAt?.toISOString?.() ?? null,
-      file_count: countMap.get(pack.id) ?? 0,
-    }));
   }
 
+  async getPack(id: string): Promise<FilePackRow> {
+    this.assertPackId(id);
+    const pack = await this.packsRepo.findOne({ where: { id: id.trim() } });
+    if (!pack) throw new NotFoundException('پک پیدا نشد');
+    const [row] = await this.toPackRows([pack]);
+    return row;
+  }
+
+  private requirePackSlug(value: unknown): string {
+    const slug = normalizeFilePackSlug(value);
+    if (!slug) {
+      throw new BadRequestException(
+        'اسلاگ پک الزامی است و فقط شامل حروف انگلیسی، عدد و خط تیره است',
+      );
+    }
+    return slug;
+  }
+
+  private slugTakenMessage(slug: string): string {
+    return 'پکی با اسلاگ «' + slug + '» از قبل وجود دارد';
+  }
+
+  private async assertSlugFree(slug: string, exceptId?: string): Promise<void> {
+    const all = await this.packsRepo.find({ select: { id: true, slug: true } });
+    const other = all.find((p) => String(p.slug ?? '').toLowerCase() === slug);
+    if (other && other.id !== exceptId) {
+      throw new ConflictException(this.slugTakenMessage(slug));
+    }
+  }
+
+  private isUniqueViolation(err: unknown): boolean {
+    const e = err as { code?: string; driverError?: { code?: string } };
+    return e?.code === '23505' || e?.driverError?.code === '23505';
+  }
+
+  /**
+   * Edit with id: updates only that pack (404 if missing), never creates.
+   * Without id (anime editor "build pack"): reuse the pack with this slug or create it.
+   */
   async upsertPack(dto: UpsertFilePackDto): Promise<FilePackRow> {
+    const slug = this.requirePackSlug(dto.slug);
+    const title = String(dto.title ?? '').trim();
+    if (!title) throw new BadRequestException('عنوان پک نمی‌تواند خالی باشد');
+
     let pack: FilePack | null = null;
+    const id = String(dto.id ?? '').trim();
+    if (id) {
+      if (!isUuid(id)) throw new BadRequestException('invalid pack id');
+      pack = await this.packsRepo.findOne({ where: { id } });
+      if (!pack) throw new NotFoundException('پک پیدا نشد');
+    } else {
+      const all = await this.packsRepo.find();
+      pack =
+        all.find((p) => String(p.slug ?? '').toLowerCase() === slug) ?? null;
+    }
+    await this.assertSlugFree(slug, pack?.id);
+    if (!pack) pack = this.packsRepo.create();
 
-    if (dto.id) {
-      if (!isUuid(dto.id.trim())) {
-        throw new BadRequestException('invalid pack id');
-      }
-      pack = await this.packsRepo.findOne({ where: { id: dto.id } });
-    }
-    if (!pack) {
-      pack = await this.packsRepo.findOne({ where: { slug: dto.slug } });
-    }
-    if (!pack) {
-      pack = this.packsRepo.create();
-    }
-
-    pack.slug = dto.slug.trim();
-    pack.title = dto.title.trim();
+    pack.slug = slug;
+    pack.title = title;
     pack.description =
       dto.description != null ? String(dto.description).trim() || null : null;
     pack.isActive = Boolean(dto.is_active);
 
-    const saved = await this.packsRepo.save(pack);
-    const fileCount = await this.packItemsRepo.count({
-      where: { packId: saved.id },
-    });
-
-    return {
-      id: saved.id,
-      slug: saved.slug,
-      title: saved.title,
-      description: saved.description,
-      is_active: saved.isActive !== false,
-      created_at: saved.createdAt?.toISOString?.() ?? null,
-      file_count: fileCount,
-    };
+    let saved: FilePack;
+    try {
+      saved = await this.packsRepo.save(pack);
+    } catch (err) {
+      if (this.isUniqueViolation(err)) {
+        throw new ConflictException(this.slugTakenMessage(slug));
+      }
+      throw err;
+    }
+    const [row] = await this.toPackRows([saved]);
+    return row;
   }
 
   async createPack(dto: CreateFilePackDto): Promise<FilePackRow> {
-    const slug = String(dto.slug ?? '').trim();
+    const slug = this.requirePackSlug(dto.slug);
     const title = String(dto.title ?? '').trim();
-    if (!slug) {
-      throw new BadRequestException('اسلاگ پک نمی‌تواند خالی باشد');
-    }
     if (!title) {
       throw new BadRequestException('عنوان پک نمی‌تواند خالی باشد');
     }
-
-    const existing = await this.packsRepo.findOne({ where: { slug } });
-    if (existing) {
-      throw new ConflictException(`پکی با اسلاگ «${slug}» از قبل وجود دارد`);
-    }
+    await this.assertSlugFree(slug);
 
     const pack = this.packsRepo.create({
       slug,
@@ -2391,30 +2552,21 @@ export class FilesAdminService {
     try {
       saved = await this.packsRepo.save(pack);
     } catch (err: unknown) {
-      const pgCode =
-        (err as { code?: string; driverError?: { code?: string } })?.code ??
-        (err as { driverError?: { code?: string } })?.driverError?.code;
-      if (pgCode === '23505') {
-        throw new ConflictException(`پکی با اسلاگ «${slug}» از قبل وجود دارد`);
+      if (this.isUniqueViolation(err)) {
+        throw new ConflictException(this.slugTakenMessage(slug));
       }
       throw err;
     }
-
-    return {
-      id: saved.id,
-      slug: saved.slug,
-      title: saved.title,
-      description: saved.description,
-      is_active: saved.isActive !== false,
-      created_at: saved.createdAt?.toISOString?.() ?? null,
-      file_count: 0,
-    };
+    const [row] = await this.toPackRows([saved]);
+    return row;
   }
 
   async deletePack(id: string): Promise<void> {
     this.assertPackId(id);
-    await this.packItemsRepo.delete({ packId: id });
-    await this.packsRepo.delete({ id });
+    await this.packItemsRepo.manager.transaction(async (em) => {
+      await em.delete(FilePackItem, { packId: id });
+      await em.delete(FilePack, { id });
+    });
   }
 
   async listPackItems(packId: string): Promise<FilePackItemRow[]> {
@@ -2431,6 +2583,12 @@ export class FilesAdminService {
       sort_order: item.sortOrder ?? 0,
       created_at: item.createdAt?.toISOString?.() ?? null,
       file_name: item.file?.fileName ?? null,
+      file_size:
+        item.file?.fileSize != null ? Number(item.file.fileSize) || 0 : null,
+      is_active: item.file ? item.file.isActive !== false : null,
+      downloads: item.file ? Number(item.file.downloads) || 0 : null,
+      type: item.file?.type ?? null,
+      missing: !item.file,
     }));
   }
 
@@ -2438,12 +2596,24 @@ export class FilesAdminService {
     this.assertPackId(packId);
     const pack = await this.packsRepo.findOne({ where: { id: packId } });
     if (!pack) throw new NotFoundException('pack not found');
-
-    await this.packItemsRepo.save({
-      packId,
-      fileKey: dto.file_key,
-      sortOrder: dto.sort_order,
+    const fileKey = String(dto.file_key ?? '').trim();
+    if (!fileKey) throw new BadRequestException('file_key is required');
+    const file = await this.filesRepo.findOne({ where: { key: fileKey } });
+    if (!file) throw new NotFoundException('فایل در بات پیدا نشد');
+    const existing = await this.packItemsRepo.findOne({
+      where: { packId, fileKey },
     });
+    if (existing) return;
+
+    try {
+      await this.packItemsRepo.save({
+        packId,
+        fileKey,
+        sortOrder: dto.sort_order,
+      });
+    } catch (err) {
+      if (!this.isUniqueViolation(err)) throw err;
+    }
   }
 
   async addPackItemsBulk(
@@ -2502,10 +2672,14 @@ export class FilesAdminService {
     dto: ReorderFilePackItemsDto,
   ): Promise<void> {
     this.assertPackId(packId);
-    await Promise.all(
-      dto.ordered_file_keys.map((fileKey, index) =>
-        this.updatePackItemSort(packId, fileKey, index + 1),
-      ),
-    );
+    await this.packItemsRepo.manager.transaction(async (em) => {
+      for (const [index, fileKey] of dto.ordered_file_keys.entries()) {
+        await em.update(
+          FilePackItem,
+          { packId, fileKey },
+          { sortOrder: index + 1 },
+        );
+      }
+    });
   }
 }

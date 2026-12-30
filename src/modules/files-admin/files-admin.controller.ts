@@ -156,8 +156,18 @@ export class FilesAdminController {
   }
 
   @Get('packs')
-  listPacks() {
-    return this.filesAdminService.listPacks();
+  @ApiOperation({
+    summary:
+      'List file packs (optional search: title, slug, or pasted pack_ bot link)',
+  })
+  listPacks(@Query('search') search?: string) {
+    return this.filesAdminService.listPacks({ search });
+  }
+
+  @Get('packs/:id')
+  @ApiOperation({ summary: 'Get one file pack with counts and linked anime' })
+  getPack(@Param('id') id: string) {
+    return this.filesAdminService.getPack(id);
   }
 
   @Post('packs')

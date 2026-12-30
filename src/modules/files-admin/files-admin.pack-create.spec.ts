@@ -11,6 +11,7 @@ function makeFilesAdminHarness(initialPacks: FilePack[] = []) {
   const packs = initialPacks.map((p) => ({ ...p }));
 
   const packsRepo = {
+    find: jest.fn(async () => packs.map((p) => ({ ...p }))),
     findOne: jest.fn(
       async ({ where }: { where: { id?: string; slug?: string } }) => {
         if (where.id) return packs.find((p) => p.id === where.id) ?? null;
@@ -36,13 +37,31 @@ function makeFilesAdminHarness(initialPacks: FilePack[] = []) {
     }),
   };
 
+  const qb = () => {
+    const q: Record<string, unknown> = {};
+    for (const m of [
+      'leftJoin',
+      'select',
+      'addSelect',
+      'where',
+      'andWhere',
+      'groupBy',
+    ]) {
+      q[m] = jest.fn(() => q);
+    }
+    q.getRawMany = jest.fn(async () => []);
+    q.getMany = jest.fn(async () => []);
+    return q;
+  };
   const packItemsRepo = {
     count: jest.fn(async () => 0),
+    createQueryBuilder: jest.fn(qb),
   };
+  const animeRepo = { createQueryBuilder: jest.fn(qb) };
 
   const service: FilesAdminService = Object.assign(
     Object.create(FilesAdminService.prototype),
-    { packsRepo, packItemsRepo },
+    { packsRepo, packItemsRepo, animeRepo },
   );
 
   return { packs, packsRepo, packItemsRepo, service };
@@ -66,6 +85,9 @@ describe('FilesAdminService.createPack', () => {
       is_active: true,
       created_at: '2026-12-28T10:00:00.000Z',
       file_count: 0,
+      inactive_file_count: 0,
+      missing_file_count: 0,
+      linked_animes: [],
     });
     expect(packs).toHaveLength(1);
   });
