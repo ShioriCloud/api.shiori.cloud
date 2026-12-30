@@ -2138,13 +2138,94 @@ export class AnimeAdminService {
     };
   }
 
+  /**
+   * Bulk subtitle insert. Skips rows whose episode number already has a subtitle
+   * for this anime (or repeats earlier in the same batch) and reports the result
+   * in the same shape as insertEpisodesBatch. All rows are written in one transaction.
+   */
   async insertSubtitlesBatch(animeIdOrSlug: string, subtitles: Payload[]) {
     const animeId = await this.resolveAnimeRecordId(animeIdOrSlug);
-    const created = [];
-    for (const row of subtitles) {
-      created.push(await this.insertSubtitle({ ...row, anime_id: animeId }));
+    if (!Array.isArray(subtitles) || subtitles.length === 0) {
+      return {
+        inserted: 0,
+        skipped: 0,
+        items: [] as Payload[],
+        errors: [] as string[],
+      };
     }
-    return created;
+
+    const created: Payload[] = [];
+    const errors: string[] = [];
+    let skipped = 0;
+
+    await this.dataSource.transaction(async (manager) => {
+      const subtitleRepo = manager.getRepository(AnimeSubtitle);
+      // Serialize concurrent bulk inserts for the same anime (no unique index on subtitles).
+      await manager
+        .getRepository(Anime)
+        .createQueryBuilder('anime')
+        .setLock('pessimistic_write')
+        .where('anime.id = :animeId', { animeId })
+        .getOne();
+
+      const existing = await subtitleRepo.find({
+        where: { animeId },
+        select: { id: true, episodeNumber: true },
+      });
+      const taken = new Set(existing.map((row) => Number(row.episodeNumber)));
+
+      for (const row of subtitles) {
+        const rawNumber = this.pick<unknown>(
+          row,
+          'episode_number',
+          'episodeNumber',
+        );
+        const episodeNumber = Number(rawNumber ?? 0);
+        if (
+          rawNumber === null ||
+          rawNumber === undefined ||
+          rawNumber === '' ||
+          !Number.isFinite(episodeNumber) ||
+          episodeNumber < 0
+        ) {
+          errors.push('شمارهٔ قسمت نامعتبر است');
+          continue;
+        }
+        if (taken.has(episodeNumber)) {
+          skipped += 1;
+          continue;
+        }
+        const saved = await subtitleRepo.save(
+          subtitleRepo.create({
+            animeId,
+            episodeNumber,
+            title: this.pick<string | null>(row, 'title', 'title') ?? null,
+            subtitleLink:
+              this.pick<string | null>(row, 'subtitle_link', 'subtitleLink') ??
+              null,
+          }),
+        );
+        taken.add(episodeNumber);
+        created.push({
+          id: saved.id,
+          anime_id: animeId,
+          episode_number: Number(saved.episodeNumber),
+          title: saved.title,
+          subtitle_link: saved.subtitleLink,
+        });
+      }
+    });
+
+    if (created.length > 0) {
+      await this.touchAnimeLastEditedAt(animeId);
+    }
+
+    return {
+      inserted: created.length,
+      skipped,
+      items: created,
+      errors,
+    };
   }
 
   async updateSubtitle(id: string, body: Payload) {
