@@ -16,6 +16,9 @@ import {
   AddFilePackItemDto,
   AddFilePackItemsBulkDto,
   CreateFilePackDto,
+  DownloadsRangeQueryDto,
+  DownloadsTopQueryDto,
+  DownloadsTrendQueryDto,
   FilePickerKeysQueryDto,
   FilePickerRecentQueryDto,
   FilePickerSearchBodyDto,
@@ -23,6 +26,7 @@ import {
   ListAnimeDownloadStatsQueryDto,
   ListFilesStatsQueryDto,
   ListBotFilesQueryDto,
+  ListPackDownloadStatsQueryDto,
   BulkBotFileStatusDto,
   PatchBotFileMetadataDto,
   ReorderFilePackItemsDto,
@@ -41,6 +45,51 @@ export class FilesAdminController {
   @ApiOperation({ summary: 'Files download overview stats' })
   overview() {
     return this.filesAdminService.getDownloadOverview();
+  }
+
+  @Get('downloads/summary')
+  @ApiOperation({ summary: 'Range-aware download summary KPIs (Asia/Tehran)' })
+  downloadsSummary(@Query() query: DownloadsRangeQueryDto) {
+    return this.filesAdminService.getDownloadsSummary(query);
+  }
+
+  @Get('downloads/trend')
+  @ApiOperation({
+    summary: 'Download trend buckets with optional previous period comparison',
+  })
+  downloadsTrend(@Query() query: DownloadsTrendQueryDto) {
+    return this.filesAdminService.getDownloadsTrend(query);
+  }
+
+  @Get('downloads/heatmap')
+  @ApiOperation({
+    summary: '7x24 weekday/hour download heatmap in Asia/Tehran',
+  })
+  downloadsHeatmap(@Query() query: DownloadsRangeQueryDto) {
+    return this.filesAdminService.getDownloadsHeatmap(query);
+  }
+
+  @Get('downloads/top')
+  @ApiOperation({ summary: 'Top downloaded anime, files, or packs in range' })
+  downloadsTop(@Query() query: DownloadsTopQueryDto) {
+    return this.filesAdminService.getDownloadsTop(query);
+  }
+
+  @Get('downloads/packs/export')
+  @ApiOperation({
+    summary: 'Export pack download stats as CSV for selected range',
+  })
+  async exportPackDownloadStats(@Query() query: ListPackDownloadStatsQueryDto) {
+    const csv = await this.filesAdminService.exportPackDownloadStatsCsv(query);
+    return { csv };
+  }
+
+  @Get('downloads/packs')
+  @ApiOperation({
+    summary: 'Paginated pack download stats (deduping shared files per pack)',
+  })
+  packDownloadStats(@Query() query: ListPackDownloadStatsQueryDto) {
+    return this.filesAdminService.listPackDownloadStats(query);
   }
 
   @Get('stats/export')
@@ -75,8 +124,15 @@ export class FilesAdminController {
 
   @Get('anime-download-stats/:animeId')
   @ApiOperation({ summary: 'Anime download stats with per-episode breakdown' })
-  animeDownloadStatDetail(@Param('animeId') animeId: string) {
-    return this.filesAdminService.getAnimeDownloadStatDetail(animeId);
+  animeDownloadStatDetail(
+    @Param('animeId') animeId: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+  ) {
+    return this.filesAdminService.getAnimeDownloadStatDetail(animeId, {
+      from,
+      to,
+    });
   }
 
   @Get('files')

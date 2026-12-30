@@ -14,6 +14,7 @@ import {
 
 const FILE_SORT_FIELDS = [
   'downloads',
+  'downloads_range',
   'created_at',
   'last_accessed',
   'file_name',
@@ -80,10 +81,19 @@ export class ListFilesStatsQueryDto {
   @Transform(({ value }) => value === 'true' || value === true)
   @IsBoolean()
   referencedZeroDownloads?: boolean;
+
+  @IsOptional()
+  @IsString()
+  from?: string;
+
+  @IsOptional()
+  @IsString()
+  to?: string;
 }
 
 const ANIME_DOWNLOAD_SORT_FIELDS = [
   'downloads',
+  'downloads_range',
   'downloads_7d',
   'downloads_30d',
   'title',
@@ -135,6 +145,14 @@ export class ListAnimeDownloadStatsQueryDto {
   @IsOptional()
   @IsIn(['asc', 'desc'])
   sortDir?: 'asc' | 'desc';
+
+  @IsOptional()
+  @IsString()
+  from?: string;
+
+  @IsOptional()
+  @IsString()
+  to?: string;
 }
 
 export class FilePickerSearchBodyDto {
@@ -318,4 +336,88 @@ export class PatchBotFileMetadataDto {
   @IsOptional()
   @IsString()
   caption?: string | null;
+}
+
+export class DownloadsRangeQueryDto {
+  @IsOptional()
+  @IsString()
+  from?: string;
+
+  @IsOptional()
+  @IsString()
+  to?: string;
+
+  @IsOptional()
+  @IsIn(['prev', 'none'])
+  compare?: 'prev' | 'none';
+}
+
+export class DownloadsTrendQueryDto extends DownloadsRangeQueryDto {
+  @IsOptional()
+  @IsIn(['day', 'week', 'month'])
+  bucket?: 'day' | 'week' | 'month';
+}
+
+export class DownloadsTopQueryDto {
+  @IsOptional()
+  @IsIn(['anime', 'file', 'pack'])
+  kind?: 'anime' | 'file' | 'pack';
+
+  @IsOptional()
+  @IsString()
+  from?: string;
+
+  @IsOptional()
+  @IsString()
+  to?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => Number.parseInt(String(value ?? '7'), 10))
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  limit?: number;
+}
+
+const PACK_DOWNLOAD_SORT_FIELDS = [
+  'downloads_range',
+  'downloads',
+  'title',
+  'files',
+  'last_accessed',
+] as const;
+
+export class ListPackDownloadStatsQueryDto {
+  @IsOptional()
+  @Transform(({ value }) => Number.parseInt(String(value ?? '1'), 10))
+  @IsInt()
+  @Min(1)
+  page?: number;
+
+  @IsOptional()
+  @Transform(({ value }) => Number.parseInt(String(value ?? '25'), 10))
+  @IsInt()
+  @Min(1)
+  @Max(500)
+  limit?: number;
+
+  @IsOptional()
+  @IsString()
+  search?: string;
+
+  @IsOptional()
+  @IsIn(PACK_DOWNLOAD_SORT_FIELDS)
+  sortBy?: (typeof PACK_DOWNLOAD_SORT_FIELDS)[number];
+
+  @IsOptional()
+  @IsIn(['asc', 'desc'])
+  sortDir?: 'asc' | 'desc';
+
+  @IsOptional()
+  @IsString()
+  from?: string;
+
+  @IsOptional()
+  @IsString()
+  to?: string;
 }

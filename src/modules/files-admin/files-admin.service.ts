@@ -23,13 +23,35 @@ import {
   FilePickerRecentQueryDto,
   FilePickerSearchBodyDto,
   FilePickerSearchQueryDto,
+  DownloadsRangeQueryDto,
+  DownloadsTopQueryDto,
+  DownloadsTrendQueryDto,
   ListAnimeDownloadStatsQueryDto,
   ListFilesStatsQueryDto,
   ListBotFilesQueryDto,
+  ListPackDownloadStatsQueryDto,
   PatchBotFileMetadataDto,
   ReorderFilePackItemsDto,
   UpsertFilePackDto,
 } from './files-admin.dto';
+import {
+  addDaysYmd,
+  buildTrendBuckets,
+  calcChangePercent,
+  normalizeSqlDay,
+  pgDowToPersianDay,
+  resolveDownloadDateRange,
+  tehranDayStartUtc,
+  tehranTodayYmd,
+  type ResolvedDownloadDateRange,
+  type TrendBucket,
+} from './download-stats.util';
+
+export type RangeDeltaFields = {
+  downloads_in_range?: number;
+  prev_downloads?: number;
+  change_percent?: number | null;
+};
 
 export type AnimeEpisodeDownloadStatRow = {
   episode_id: string;
@@ -38,7 +60,7 @@ export type AnimeEpisodeDownloadStatRow = {
   file_name: string | null;
   downloads: number;
   last_accessed: string | null;
-};
+} & RangeDeltaFields;
 
 export type AnimeSubtitleDownloadStatRow = {
   subtitle_id: string;
@@ -47,7 +69,7 @@ export type AnimeSubtitleDownloadStatRow = {
   file_name: string | null;
   downloads: number;
   last_accessed: string | null;
-};
+} & RangeDeltaFields;
 
 export type AnimeSubtitlePackDownloadStatRow = {
   pack_id: string;
@@ -56,7 +78,7 @@ export type AnimeSubtitlePackDownloadStatRow = {
   file_name: string | null;
   downloads: number;
   last_accessed: string | null;
-};
+} & RangeDeltaFields;
 
 export type AnimeEpisodePackItemDownloadStatRow = {
   file_key: string;
@@ -64,7 +86,7 @@ export type AnimeEpisodePackItemDownloadStatRow = {
   downloads: number;
   last_accessed: string | null;
   sort_order: number;
-};
+} & RangeDeltaFields;
 
 export type AnimeEpisodePackDownloadStat = {
   pack_slug: string;
@@ -75,6 +97,7 @@ export type AnimeEpisodePackDownloadStat = {
 export type AnimeDownloadStatRow = {
   anime_id: string;
   anime_title: string;
+  anime_title_romaji?: string | null;
   anime_slug: string | null;
   anime_year: number | null;
   anime_season: string | null;
@@ -88,14 +111,91 @@ export type AnimeDownloadStatRow = {
   subtitles_total: number;
   subtitle_packs_with_file: number;
   last_accessed: string | null;
-};
+  sparkline?: number[];
+} & RangeDeltaFields;
 
 export type AnimeDownloadStatDetail = AnimeDownloadStatRow & {
+  from?: string;
+  to?: string;
+  share_percent?: number | null;
+  rank?: number | null;
   episodes: AnimeEpisodeDownloadStatRow[];
   subtitles: AnimeSubtitleDownloadStatRow[];
   subtitle_packs: AnimeSubtitlePackDownloadStatRow[];
   episode_pack: AnimeEpisodePackDownloadStat | null;
   daily_trend: DownloadDailyTrendPoint[];
+};
+
+export type DownloadsSummaryResponse = {
+  from: string;
+  to: string;
+  prevFrom: string | null;
+  prevTo: string | null;
+  downloadsInRange: number;
+  prevDownloads: number | null;
+  changePercent: number | null;
+  dailyAverage: number;
+  peakDay: { date: string; count: number } | null;
+  todayDownloads: number;
+  yesterdaySameTimeDownloads: number;
+  totalDownloadsLifetime: number;
+  totalFiles: number;
+  activeFiles: number;
+  staleFiles: number;
+  neverDownloaded: number;
+  orphanFiles: number;
+  orphanWithDownloads: number;
+  referencedZeroDownloads: number;
+  inactiveReferencedFiles: number;
+  eventTrackingSince: string | null;
+};
+
+export type DownloadsTrendResponse = {
+  from: string;
+  to: string;
+  prevFrom: string | null;
+  prevTo: string | null;
+  bucket: TrendBucket;
+  points: DownloadDailyTrendPoint[];
+};
+
+export type DownloadsHeatmapResponse = {
+  from: string;
+  to: string;
+  cells: { day: number; hour: number; count: number }[];
+  maxCount: number;
+  peak: { day: number; hour: number; count: number } | null;
+};
+
+export type DownloadsTopItem = {
+  id: string;
+  label: string;
+  sublabel?: string | null;
+  slug?: string | null;
+  downloads: number;
+  prev_downloads: number;
+  change_percent: number | null;
+};
+
+export type DownloadsTopResponse = {
+  kind: 'anime' | 'file' | 'pack';
+  from: string;
+  to: string;
+  items: DownloadsTopItem[];
+};
+
+export type PackDownloadStatRow = {
+  pack_id: string;
+  slug: string;
+  title: string;
+  is_active: boolean;
+  file_count: number;
+  downloads_in_range: number;
+  prev_downloads: number;
+  change_percent: number | null;
+  total_downloads: number;
+  last_accessed: string | null;
+  linked_animes: LinkedAnimeRef[];
 };
 
 export type FileDownloadCatalogRef = {
@@ -115,7 +215,7 @@ export type FileDownloadStatRow = {
   created_at: string | null;
   is_active: boolean;
   catalog_refs: FileDownloadCatalogRef[];
-};
+} & RangeDeltaFields;
 
 export type FilePickerItemRow = {
   key: string;
@@ -127,6 +227,8 @@ export type FilePickerItemRow = {
 export type DownloadDailyTrendPoint = {
   date: string;
   count: number;
+  prev_date?: string | null;
+  prev_count?: number | null;
 };
 
 export type DownloadLeaderboardKey =
@@ -372,6 +474,7 @@ const normalizeAnimeYear = (raw: unknown): number | null => {
 type AnimeDownloadAggInternal = {
   anime_id: string;
   anime_title: string;
+  anime_title_romaji: string | null;
   anime_slug: string | null;
   anime_year: number | null;
   anime_season: string | null;
@@ -836,11 +939,11 @@ export class FilesAdminService {
         'downloadsLast30d',
       )
       .addSelect(
-        `COUNT(*) FILTER (WHERE e.downloadedAt >= date_trunc('week', NOW()))`,
+        `COUNT(*) FILTER (WHERE e.downloadedAt >= ((date_trunc('week', (NOW() AT TIME ZONE 'Asia/Tehran') + INTERVAL '2 days') - INTERVAL '2 days') AT TIME ZONE 'Asia/Tehran'))`,
         'downloadsThisWeek',
       )
       .addSelect(
-        `COUNT(*) FILTER (WHERE e.downloadedAt >= date_trunc('week', NOW()) - INTERVAL '7 days' AND e.downloadedAt < date_trunc('week', NOW()))`,
+        `COUNT(*) FILTER (WHERE e.downloadedAt >= ((date_trunc('week', (NOW() AT TIME ZONE 'Asia/Tehran') + INTERVAL '2 days') - INTERVAL '9 days') AT TIME ZONE 'Asia/Tehran') AND e.downloadedAt < ((date_trunc('week', (NOW() AT TIME ZONE 'Asia/Tehran') + INTERVAL '2 days') - INTERVAL '2 days') AT TIME ZONE 'Asia/Tehran'))`,
         'downloadsPreviousWeek',
       )
       .addSelect('MIN(e.downloadedAt)', 'eventTrackingSince')
@@ -1417,6 +1520,7 @@ export class FilesAdminService {
     return {
       anime_id: anime.id,
       anime_title: anime.title,
+      anime_title_romaji: anime.titleRomaji ?? null,
       anime_slug: anime.slug,
       anime_year: normalizeAnimeYear(anime.year),
       anime_season: normalizeAnimeSeason(anime.season),
@@ -1473,6 +1577,7 @@ export class FilesAdminService {
     return {
       anime_id: agg.anime_id,
       anime_title: agg.anime_title,
+      anime_title_romaji: agg.anime_title_romaji,
       anime_slug: agg.anime_slug,
       anime_year: agg.anime_year,
       anime_season: agg.anime_season,
@@ -1522,8 +1627,12 @@ export class FilesAdminService {
     return result;
   }
 
-  private async buildAnimeDownloadIndex(): Promise<{
-    listRows: AnimeDownloadStatRow[];
+  private async getLeanAnimeDownloadBaseIndex(): Promise<{
+    baseRows: Omit<
+      AnimeDownloadStatRow,
+      'downloads_last_7d' | 'downloads_last_30d'
+    >[];
+    keysByAnimeId: Map<string, string[]>;
     searchBlobByAnimeId: Map<string, string>;
   }> {
     const now = Date.now();
@@ -1531,40 +1640,65 @@ export class FilesAdminService {
       this.animeDownloadIndexCache &&
       this.animeDownloadIndexCache.expiresAt > now
     ) {
-      const { baseRows, keysByAnimeId, searchBlobByAnimeId } =
-        this.animeDownloadIndexCache;
-      const listRows = await this.hydrateAnimeDownloadPeriodStats(
-        baseRows,
-        keysByAnimeId,
-      );
-      return { listRows, searchBlobByAnimeId };
+      return {
+        baseRows: this.animeDownloadIndexCache.baseRows,
+        keysByAnimeId: this.animeDownloadIndexCache.keysByAnimeId,
+        searchBlobByAnimeId: this.animeDownloadIndexCache.searchBlobByAnimeId,
+      };
     }
 
-    const [episodes, subtitles, subtitlePacks, animesWithEpisodePack] =
+    const [animeRaw, episodesRaw, subtitlesRaw, subtitlePacksRaw] =
       await Promise.all([
-        this.episodeRepo
-          .createQueryBuilder('e')
-          .innerJoinAndSelect('e.anime', 'a')
-          .getMany(),
-        this.subtitleRepo
-          .createQueryBuilder('s')
-          .innerJoinAndSelect('s.anime', 'a')
-          .getMany(),
-        this.subtitlePackRepo
-          .createQueryBuilder('sp')
-          .innerJoinAndSelect('sp.anime', 'a')
-          .getMany(),
         this.animeRepo
           .createQueryBuilder('a')
-          .where('a.episodePackLink IS NOT NULL')
-          .andWhere("a.episodePackLink <> ''")
-          .getMany(),
+          .select('a.id', 'id')
+          .addSelect('a.title', 'title')
+          .addSelect('a.titleRomaji', 'title_romaji')
+          .addSelect('a.slug', 'slug')
+          .addSelect('a.year', 'year')
+          .addSelect('a.season', 'season')
+          .addSelect('a.episodePackLink', 'episode_pack_link')
+          .getRawMany<{
+            id: string;
+            title: string;
+            title_romaji: string | null;
+            slug: string | null;
+            year: number | null;
+            season: string | null;
+            episode_pack_link: string | null;
+          }>(),
+        this.episodeRepo
+          .createQueryBuilder('e')
+          .select('e.animeId', 'anime_id')
+          .addSelect('e.downloadLink', 'download_link')
+          .getRawMany<{ anime_id: string; download_link: string | null }>(),
+        this.subtitleRepo
+          .createQueryBuilder('s')
+          .select('s.animeId', 'anime_id')
+          .addSelect('s.subtitleLink', 'subtitle_link')
+          .getRawMany<{ anime_id: string; subtitle_link: string | null }>(),
+        this.subtitlePackRepo
+          .createQueryBuilder('sp')
+          .select('sp.animeId', 'anime_id')
+          .addSelect('sp.subtitleLink', 'subtitle_link')
+          .getRawMany<{ anime_id: string; subtitle_link: string | null }>(),
       ]);
 
+    const animeById = new Map<string, AnimeMetaForDownloadAgg>();
     const packSlugByAnimeId = new Map<string, string>();
-    for (const anime of animesWithEpisodePack) {
-      const slug = parseTelegramPackSlugFromLink(anime.episodePackLink);
-      if (slug) packSlugByAnimeId.set(anime.id, slug);
+    for (const row of animeRaw) {
+      animeById.set(row.id, {
+        id: row.id,
+        title: row.title,
+        titleRomaji: row.title_romaji,
+        slug: row.slug,
+        year: row.year,
+        season: row.season,
+      });
+      if (row.episode_pack_link) {
+        const slug = parseTelegramPackSlugFromLink(row.episode_pack_link);
+        if (slug) packSlugByAnimeId.set(row.id, slug);
+      }
     }
 
     const episodePackBySlug = await this.loadEpisodePackItemsBySlug([
@@ -1577,65 +1711,85 @@ export class FilesAdminService {
       if (clean) allKeys.add(clean);
     };
 
-    for (const ep of episodes)
-      absorbKey(parseTelegramFileKeyFromLink(ep.downloadLink));
-    for (const row of subtitles)
-      absorbKey(parseTelegramFileKeyFromLink(row.subtitleLink));
-    for (const row of subtitlePacks) {
-      absorbKey(parseTelegramFileKeyFromLink(row.subtitleLink));
-    }
+    for (const ep of episodesRaw)
+      absorbKey(parseTelegramFileKeyFromLink(ep.download_link));
+    for (const row of subtitlesRaw)
+      absorbKey(parseTelegramFileKeyFromLink(row.subtitle_link));
+    for (const row of subtitlePacksRaw)
+      absorbKey(parseTelegramFileKeyFromLink(row.subtitle_link));
     for (const { items } of episodePackBySlug.values()) {
       for (const item of items) absorbKey(item.fileKey);
     }
 
-    const files =
+    const filesRaw =
       allKeys.size > 0
-        ? await this.filesRepo.find({ where: { key: In([...allKeys]) } })
+        ? await this.filesRepo
+            .createQueryBuilder('f')
+            .select('f.key', 'key')
+            .addSelect('f.downloads', 'downloads')
+            .addSelect('f.lastAccessed', 'last_accessed')
+            .where('f.key IN (:...keys)', { keys: [...allKeys] })
+            .getRawMany<{
+              key: string;
+              downloads: number | string | null;
+              last_accessed: Date | string | null;
+            }>()
         : [];
-    const fileMap = new Map(files.map((f) => [f.key, f]));
+    const fileMap = new Map<string, BotFile>();
+    for (const f of filesRaw) {
+      fileMap.set(f.key, {
+        key: f.key,
+        downloads: Number(f.downloads) || 0,
+        lastAccessed:
+          f.last_accessed instanceof Date
+            ? f.last_accessed
+            : f.last_accessed
+              ? new Date(String(f.last_accessed))
+              : null,
+      } as BotFile);
+    }
 
     const byAnime = new Map<string, AnimeDownloadAggInternal>();
 
-    for (const ep of episodes) {
-      const anime = ep.anime;
+    for (const ep of episodesRaw) {
+      const anime = animeById.get(ep.anime_id);
       if (!anime) continue;
       const agg = this.getOrCreateAnimeDownloadAgg(byAnime, anime);
       agg.episodes_total += 1;
-      const fileKey = parseTelegramFileKeyFromLink(ep.downloadLink);
+      const fileKey = parseTelegramFileKeyFromLink(ep.download_link);
       if (fileKey && fileMap.has(fileKey)) {
         agg.episodes_with_file += 1;
         this.mergeBotFileIntoAnimeAgg(agg, fileKey, fileMap);
       }
     }
 
-    for (const row of subtitles) {
-      const anime = row.anime;
+    for (const row of subtitlesRaw) {
+      const anime = animeById.get(row.anime_id);
       if (!anime) continue;
       const agg = this.getOrCreateAnimeDownloadAgg(byAnime, anime);
       agg.subtitles_total += 1;
-      const fileKey = parseTelegramFileKeyFromLink(row.subtitleLink);
+      const fileKey = parseTelegramFileKeyFromLink(row.subtitle_link);
       if (fileKey && fileMap.has(fileKey)) {
         agg.subtitles_with_file += 1;
         this.mergeBotFileIntoAnimeAgg(agg, fileKey, fileMap);
       }
     }
 
-    for (const row of subtitlePacks) {
-      const anime = row.anime;
+    for (const row of subtitlePacksRaw) {
+      const anime = animeById.get(row.anime_id);
       if (!anime) continue;
       const agg = this.getOrCreateAnimeDownloadAgg(byAnime, anime);
-      const fileKey = parseTelegramFileKeyFromLink(row.subtitleLink);
+      const fileKey = parseTelegramFileKeyFromLink(row.subtitle_link);
       if (fileKey && fileMap.has(fileKey)) {
         agg.subtitle_packs_with_file += 1;
         this.mergeBotFileIntoAnimeAgg(agg, fileKey, fileMap);
       }
     }
 
-    for (const anime of animesWithEpisodePack) {
-      const packSlug = packSlugByAnimeId.get(anime.id);
-      if (!packSlug) continue;
+    for (const [animeId, packSlug] of packSlugByAnimeId.entries()) {
+      const anime = animeById.get(animeId);
       const packBucket = episodePackBySlug.get(packSlug);
-      if (!packBucket) continue;
+      if (!anime || !packBucket) continue;
       const agg = this.getOrCreateAnimeDownloadAgg(byAnime, anime);
       for (const item of packBucket.items) {
         this.mergeBotFileIntoAnimeAgg(agg, item.fileKey, fileMap);
@@ -1665,14 +1819,47 @@ export class FilesAdminService {
       baseRows,
       keysByAnimeId,
       searchBlobByAnimeId,
-      expiresAt: now + 60_000,
+      expiresAt: now + 120_000,
     };
 
-    const listRows = await this.hydrateAnimeDownloadPeriodStats(
-      baseRows,
-      keysByAnimeId,
-    );
-    return { listRows, searchBlobByAnimeId };
+    return { baseRows, keysByAnimeId, searchBlobByAnimeId };
+  }
+
+  private async buildAnimeDownloadIndex(
+    range?: ResolvedDownloadDateRange,
+  ): Promise<{
+    listRows: AnimeDownloadStatRow[];
+    keysByAnimeId: Map<string, string[]>;
+    searchBlobByAnimeId: Map<string, string>;
+  }> {
+    const { baseRows, keysByAnimeId, searchBlobByAnimeId } =
+      await this.getLeanAnimeDownloadBaseIndex();
+    const [periodRows, rangeCounts] = await Promise.all([
+      this.hydrateAnimeDownloadPeriodStats(baseRows, keysByAnimeId),
+      range
+        ? this.loadFileKeyEventRangeCounts(range, true)
+        : Promise.resolve(null),
+    ]);
+    const listRows = rangeCounts
+      ? periodRows.map((row) => {
+          const keys = keysByAnimeId.get(row.anime_id) ?? [];
+          let cur = 0;
+          let prev = 0;
+          for (const k of keys) {
+            const c = rangeCounts.get(k);
+            if (!c) continue;
+            cur += c.cur;
+            prev += c.prev;
+          }
+          return {
+            ...row,
+            downloads_in_range: cur,
+            prev_downloads: prev,
+            change_percent: calcChangePercent(cur, prev),
+          };
+        })
+      : periodRows;
+    return { listRows, keysByAnimeId, searchBlobByAnimeId };
   }
 
   private filterSortAnimeDownloadRows(
@@ -1731,6 +1918,11 @@ export class FilesAdminService {
         case 'downloads_30d':
           cmp = a.downloads_last_30d - b.downloads_last_30d;
           break;
+        case 'downloads_range':
+          cmp =
+            (a.downloads_in_range ?? a.downloads_last_30d) -
+            (b.downloads_in_range ?? b.downloads_last_30d);
+          break;
         case 'downloads':
         default:
           cmp = a.total_downloads - b.total_downloads;
@@ -1763,10 +1955,11 @@ export class FilesAdminService {
     filter_options: { years: number[]; seasons: string[] };
   }> {
     const page = query.page && query.page > 0 ? query.page : 1;
-    const limit = query.limit && query.limit > 0 ? query.limit : 20;
+    const limit = query.limit && query.limit > 0 ? query.limit : 25;
+    const range = resolveDownloadDateRange({ from: query.from, to: query.to });
 
-    const { listRows, searchBlobByAnimeId } =
-      await this.buildAnimeDownloadIndex();
+    const { listRows, keysByAnimeId, searchBlobByAnimeId } =
+      await this.buildAnimeDownloadIndex(range);
     const filter_options = this.animeDownloadFilterOptions(listRows);
     const filtered = this.filterSortAnimeDownloadRows(
       listRows,
@@ -1775,15 +1968,25 @@ export class FilesAdminService {
     );
 
     const total = filtered.length;
-    const items = filtered.slice((page - 1) * limit, page * limit);
+    const pageRows = filtered.slice((page - 1) * limit, page * limit);
+    const sparklines = await this.buildAnimeSparklines(
+      pageRows.map((r) => r.anime_id),
+      keysByAnimeId,
+      range,
+    );
+    const items = pageRows.map((r) => ({
+      ...r,
+      sparkline: sparklines.get(r.anime_id) ?? [],
+    }));
     return { items, total, filter_options };
   }
 
   async exportAnimeDownloadStatsCsv(
     query: ListAnimeDownloadStatsQueryDto,
   ): Promise<string> {
+    const range = resolveDownloadDateRange({ from: query.from, to: query.to });
     const { listRows, searchBlobByAnimeId } =
-      await this.buildAnimeDownloadIndex();
+      await this.buildAnimeDownloadIndex(range);
     const items = this.filterSortAnimeDownloadRows(
       listRows,
       searchBlobByAnimeId,
@@ -1796,6 +1999,9 @@ export class FilesAdminService {
       'anime_slug',
       'anime_year',
       'anime_season',
+      'downloads_in_range',
+      'prev_downloads',
+      'change_percent',
       'total_downloads',
       'downloads_last_7d',
       'downloads_last_30d',
@@ -1815,6 +2021,9 @@ export class FilesAdminService {
         row.anime_slug,
         row.anime_year,
         row.anime_season,
+        row.downloads_in_range ?? 0,
+        row.prev_downloads ?? 0,
+        row.change_percent ?? '',
         row.total_downloads,
         row.downloads_last_7d,
         row.downloads_last_30d,
@@ -1835,6 +2044,7 @@ export class FilesAdminService {
 
   async getAnimeDownloadStatDetail(
     animeId: string,
+    query?: { from?: string; to?: string },
   ): Promise<AnimeDownloadStatDetail> {
     const id = String(animeId ?? '').trim();
     if (!isUuid(id)) throw new BadRequestException('invalid anime id');
@@ -1972,18 +2182,74 @@ export class FilesAdminService {
       };
     }
 
-    const eventByKey = await this.loadFileKeyEventPeriodCounts();
+    const range = resolveDownloadDateRange({
+      from: query?.from,
+      to: query?.to,
+    });
+    const [eventByKey, rangeByKey, dailyTrend, allRangeIndex] =
+      await Promise.all([
+        this.loadFileKeyEventPeriodCounts(),
+        this.loadFileKeyEventRangeCounts(range, true),
+        this.buildTrendForKeys(agg.countedKeys, range, 'day', true),
+        this.buildAnimeDownloadIndex(range),
+      ]);
     this.applyEventPeriodCountsToAnimeAgg(agg, eventByKey);
-    const dailyTrend = await this.buildAnimeDailyTrendForKeys(agg.countedKeys);
+
+    let animeCur = 0;
+    let animePrev = 0;
+    for (const k of agg.countedKeys) {
+      const c = rangeByKey.get(k);
+      if (!c) continue;
+      animeCur += c.cur;
+      animePrev += c.prev;
+    }
+
+    const totalRangeAcrossAll = allRangeIndex.listRows.reduce(
+      (acc, r) => acc + (r.downloads_in_range ?? 0),
+      0,
+    );
+    const sortedByRange = [...allRangeIndex.listRows].sort(
+      (a, b) => (b.downloads_in_range ?? 0) - (a.downloads_in_range ?? 0),
+    );
+    const rankIdx = sortedByRange.findIndex((r) => r.anime_id === id);
+    const rank = rankIdx >= 0 ? rankIdx + 1 : null;
+    const sharePercent =
+      totalRangeAcrossAll > 0
+        ? Math.round((animeCur / totalRangeAcrossAll) * 1000) / 10
+        : null;
+
+    const attachDelta = <T extends { file_key: string | null }>(row: T) => {
+      const c = row.file_key ? rangeByKey.get(row.file_key) : undefined;
+      const cur = c?.cur ?? 0;
+      const prev = c?.prev ?? 0;
+      return {
+        ...row,
+        downloads_in_range: cur,
+        prev_downloads: prev,
+        change_percent: calcChangePercent(cur, prev),
+      };
+    };
 
     const summary = this.mapAnimeDownloadAggToRow(agg);
 
     return {
       ...summary,
-      episodes: episodeRows,
-      subtitles: subtitleRows,
-      subtitle_packs: subtitlePackRows,
-      episode_pack: episodePack,
+      from: range.from,
+      to: range.to,
+      downloads_in_range: animeCur,
+      prev_downloads: animePrev,
+      change_percent: calcChangePercent(animeCur, animePrev),
+      share_percent: sharePercent,
+      rank,
+      episodes: episodeRows.map(attachDelta),
+      subtitles: subtitleRows.map(attachDelta),
+      subtitle_packs: subtitlePackRows.map(attachDelta),
+      episode_pack: episodePack
+        ? {
+            ...episodePack,
+            items: episodePack.items.map(attachDelta),
+          }
+        : null,
       daily_trend: dailyTrend,
     };
   }
@@ -1992,8 +2258,15 @@ export class FilesAdminService {
     query: ListFilesStatsQueryDto,
   ): Promise<{ items: FileDownloadStatRow[]; total: number }> {
     const page = query.page && query.page > 0 ? query.page : 1;
-    const limit = query.limit && query.limit > 0 ? query.limit : 20;
+    const limit = query.limit && query.limit > 0 ? query.limit : 25;
     const sortDir = query.sortDir === 'asc' ? 'ASC' : 'DESC';
+    const hasRange =
+      Boolean(query.from) ||
+      Boolean(query.to) ||
+      query.sortBy === 'downloads_range';
+    const range = hasRange
+      ? resolveDownloadDateRange({ from: query.from, to: query.to })
+      : null;
 
     const referencedKeys = this.needsReferencedKeysForDownloadFilters(query)
       ? await this.getReferencedFileKeysSet()
@@ -2003,21 +2276,73 @@ export class FilesAdminService {
     this.applyDownloadListFilters(qb, query, referencedKeys);
 
     const total = await qb.clone().getCount();
-    const files = await qb
-      .orderBy(this.sortColumn(query.sortBy), sortDir, 'NULLS LAST')
-      .addOrderBy('f.key', 'ASC')
-      .skip((page - 1) * limit)
-      .take(limit)
-      .getMany();
+    let files: BotFile[];
+    let rangeCounts: Map<string, { cur: number; prev: number }> | null = null;
+
+    if (query.sortBy === 'downloads_range' && range) {
+      rangeCounts = await this.loadFileKeyEventRangeCounts(range, true);
+      const matched = await qb
+        .select('f.key', 'key')
+        .addSelect('f.downloads', 'downloads')
+        .getRawMany<{ key: string; downloads: number | string | null }>();
+      const dir = sortDir === 'ASC' ? 1 : -1;
+      matched.sort((a, b) => {
+        const ac = rangeCounts!.get(a.key)?.cur ?? 0;
+        const bc = rangeCounts!.get(b.key)?.cur ?? 0;
+        if (ac !== bc) return (ac - bc) * dir;
+        const ad = Number(a.downloads) || 0;
+        const bd = Number(b.downloads) || 0;
+        if (ad !== bd) return (ad - bd) * dir;
+        return a.key.localeCompare(b.key);
+      });
+      const pageKeys = matched
+        .slice((page - 1) * limit, page * limit)
+        .map((r) => r.key);
+      if (pageKeys.length === 0) {
+        files = [];
+      } else {
+        const loaded = await this.filesRepo.find({
+          where: { key: In(pageKeys) },
+        });
+        const byKey = new Map(loaded.map((f) => [f.key, f]));
+        files = pageKeys
+          .map((k) => byKey.get(k))
+          .filter((f): f is BotFile => Boolean(f));
+      }
+    } else {
+      files = await qb
+        .orderBy(this.sortColumn(query.sortBy), sortDir, 'NULLS LAST')
+        .addOrderBy('f.key', 'ASC')
+        .skip((page - 1) * limit)
+        .take(limit)
+        .getMany();
+      if (range && files.length > 0) {
+        rangeCounts = await this.loadFileKeyEventRangeCounts(
+          range,
+          true,
+          files.map((f) => f.key),
+        );
+      }
+    }
 
     const catalogRefsByKey = await this.getCatalogRefsForKeys(
       files.map((f) => f.key),
     );
 
     return {
-      items: files.map((f) =>
-        this.mapFileStat(f, catalogRefsByKey.get(f.key) ?? []),
-      ),
+      items: files.map((f) => {
+        const base = this.mapFileStat(f, catalogRefsByKey.get(f.key) ?? []);
+        if (!rangeCounts) return base;
+        const c = rangeCounts.get(f.key);
+        const cur = c?.cur ?? 0;
+        const prev = c?.prev ?? 0;
+        return {
+          ...base,
+          downloads_in_range: cur,
+          prev_downloads: prev,
+          change_percent: calcChangePercent(cur, prev),
+        };
+      }),
       total,
     };
   }
@@ -2034,6 +2359,9 @@ export class FilesAdminService {
       'file_name',
       'caption',
       'file_size',
+      'downloads_in_range',
+      'prev_downloads',
+      'change_percent',
       'downloads',
       'is_active',
       'created_at',
@@ -2046,6 +2374,9 @@ export class FilesAdminService {
         row.file_name,
         row.caption,
         row.file_size,
+        row.downloads_in_range ?? '',
+        row.prev_downloads ?? '',
+        row.change_percent ?? '',
         row.downloads,
         row.is_active,
         row.created_at,
@@ -2681,5 +3012,696 @@ export class FilesAdminService {
         );
       }
     });
+  }
+
+  private async loadFileKeyEventRangeCounts(
+    range: ResolvedDownloadDateRange,
+    includePrev = true,
+    restrictKeys?: string[],
+  ): Promise<Map<string, { cur: number; prev: number }>> {
+    if (restrictKeys && restrictKeys.length === 0) return new Map();
+    const minUtc = includePrev ? range.prevFromUtc : range.fromUtc;
+    const qb = this.downloadEventsRepo
+      .createQueryBuilder('e')
+      .select('e.fileKey', 'file_key')
+      .addSelect(
+        'COUNT(*) FILTER (WHERE e.downloadedAt >= :fromUtc AND e.downloadedAt < :toUtc)',
+        'cur',
+      )
+      .addSelect(
+        includePrev
+          ? 'COUNT(*) FILTER (WHERE e.downloadedAt >= :prevFromUtc AND e.downloadedAt < :prevToUtc)'
+          : '0',
+        'prev',
+      )
+      .where('e.downloadedAt >= :minUtc AND e.downloadedAt < :toUtc', {
+        minUtc,
+        fromUtc: range.fromUtc,
+        toUtc: range.toExclusiveUtc,
+        prevFromUtc: range.prevFromUtc,
+        prevToUtc: range.prevToExclusiveUtc,
+      });
+    if (restrictKeys && restrictKeys.length > 0) {
+      qb.andWhere('e.fileKey IN (:...restrictKeys)', { restrictKeys });
+    }
+    const rows = await qb
+      .groupBy('e.fileKey')
+      .getRawMany<{ file_key: string; cur: string; prev: string }>();
+
+    const map = new Map<string, { cur: number; prev: number }>();
+    for (const r of rows) {
+      const k = String(r.file_key ?? '').trim();
+      if (!k) continue;
+      map.set(k, {
+        cur: Number(r.cur) || 0,
+        prev: Number(r.prev) || 0,
+      });
+    }
+    return map;
+  }
+
+  private bucketSqlExpression(bucket: TrendBucket): string {
+    if (bucket === 'week') {
+      return "(date_trunc('week', (e.downloadedAt AT TIME ZONE 'Asia/Tehran') + INTERVAL '2 days') - INTERVAL '2 days')::date";
+    }
+    if (bucket === 'month') {
+      return "date_trunc('month', e.downloadedAt AT TIME ZONE 'Asia/Tehran')::date";
+    }
+    return "(e.downloadedAt AT TIME ZONE 'Asia/Tehran')::date";
+  }
+
+  private async buildTrendForKeys(
+    keys: Set<string> | null,
+    range: ResolvedDownloadDateRange,
+    bucket: TrendBucket,
+    comparePrev: boolean,
+  ): Promise<DownloadDailyTrendPoint[]> {
+    const curKeys = buildTrendBuckets(range.from, range.to, bucket);
+    const prevKeys = comparePrev
+      ? buildTrendBuckets(range.prevFrom, range.prevTo, bucket)
+      : [];
+
+    if (keys && keys.size === 0) {
+      return curKeys.map((date, i) => ({
+        date,
+        count: 0,
+        ...(comparePrev
+          ? { prev_date: prevKeys[i] ?? null, prev_count: 0 }
+          : {}),
+      }));
+    }
+
+    const expr = this.bucketSqlExpression(bucket);
+    const fetchMap = async (fromUtc: Date, toUtc: Date) => {
+      const qb = this.downloadEventsRepo
+        .createQueryBuilder('e')
+        .select(expr, 'day')
+        .addSelect('COUNT(*)', 'count')
+        .where('e.downloadedAt >= :fromUtc AND e.downloadedAt < :toUtc', {
+          fromUtc,
+          toUtc,
+        });
+      if (keys) {
+        qb.andWhere('e.fileKey IN (:...keys)', { keys: [...keys] });
+      }
+      const rows = await qb
+        .groupBy('day')
+        .orderBy('day', 'ASC')
+        .getRawMany<{ day: string | Date; count: string }>();
+      const m = new Map<string, number>();
+      for (const r of rows) {
+        m.set(normalizeSqlDay(r.day), Number(r.count) || 0);
+      }
+      return m;
+    };
+
+    const [curMap, prevMap] = await Promise.all([
+      fetchMap(range.fromUtc, range.toExclusiveUtc),
+      comparePrev
+        ? fetchMap(range.prevFromUtc, range.prevToExclusiveUtc)
+        : Promise.resolve(null),
+    ]);
+
+    return curKeys.map((date, i) => {
+      const prevDate = prevKeys[i] ?? null;
+      return {
+        date,
+        count: curMap.get(date) ?? 0,
+        ...(comparePrev
+          ? {
+              prev_date: prevDate,
+              prev_count:
+                prevDate && prevMap ? (prevMap.get(prevDate) ?? 0) : 0,
+            }
+          : {}),
+      };
+    });
+  }
+
+  private async buildAnimeSparklines(
+    animeIds: string[],
+    keysByAnimeId: Map<string, string[]>,
+    range: ResolvedDownloadDateRange,
+  ): Promise<Map<string, number[]>> {
+    const result = new Map<string, number[]>();
+    if (animeIds.length === 0) return result;
+    const allKeys = new Set<string>();
+    for (const id of animeIds) {
+      for (const k of keysByAnimeId.get(id) ?? []) allKeys.add(k);
+    }
+    const dayKeys = buildTrendBuckets(range.from, range.to, 'day');
+    const bucketCount = Math.min(12, Math.max(1, dayKeys.length));
+    if (allKeys.size === 0) {
+      for (const id of animeIds) {
+        result.set(id, Array(bucketCount).fill(0));
+      }
+      return result;
+    }
+
+    const rows = await this.downloadEventsRepo
+      .createQueryBuilder('e')
+      .select('e.fileKey', 'file_key')
+      .addSelect("(e.downloadedAt AT TIME ZONE 'Asia/Tehran')::date", 'day')
+      .addSelect('COUNT(*)', 'count')
+      .where('e.fileKey IN (:...keys)', { keys: [...allKeys] })
+      .andWhere('e.downloadedAt >= :fromUtc AND e.downloadedAt < :toUtc', {
+        fromUtc: range.fromUtc,
+        toUtc: range.toExclusiveUtc,
+      })
+      .groupBy('e.fileKey')
+      .addGroupBy('day')
+      .getRawMany<{ file_key: string; day: string | Date; count: string }>();
+
+    const dayIndex = new Map<string, number>();
+    dayKeys.forEach((d, idx) => dayIndex.set(d, idx));
+
+    const byKey = new Map<string, number[]>();
+    for (const r of rows) {
+      const k = String(r.file_key ?? '').trim();
+      const idx = dayIndex.get(normalizeSqlDay(r.day));
+      if (!k || idx == null) continue;
+      const bIdx = Math.min(
+        bucketCount - 1,
+        Math.floor((idx * bucketCount) / dayKeys.length),
+      );
+      let arr = byKey.get(k);
+      if (!arr) {
+        arr = Array(bucketCount).fill(0);
+        byKey.set(k, arr);
+      }
+      arr[bIdx] += Number(r.count) || 0;
+    }
+
+    for (const id of animeIds) {
+      const arr = Array(bucketCount).fill(0);
+      for (const k of keysByAnimeId.get(id) ?? []) {
+        const ka = byKey.get(k);
+        if (!ka) continue;
+        for (let i = 0; i < bucketCount; i++) arr[i] += ka[i];
+      }
+      result.set(id, arr);
+    }
+    return result;
+  }
+
+  async getDownloadsSummary(
+    query: DownloadsRangeQueryDto,
+  ): Promise<DownloadsSummaryResponse> {
+    const range = resolveDownloadDateRange({ from: query.from, to: query.to });
+    const comparePrev = query.compare !== 'none';
+    const now = new Date();
+    const todayYmd = tehranTodayYmd(now);
+    const todayStartUtc = tehranDayStartUtc(todayYmd);
+    const yesterdayYmd = addDaysYmd(todayYmd, -1);
+    const yesterdayStartUtc = tehranDayStartUtc(yesterdayYmd);
+    const elapsedTodayMs = Math.max(0, now.getTime() - todayStartUtc.getTime());
+    const yesterdaySameTimeUtc = new Date(
+      yesterdayStartUtc.getTime() + elapsedTodayMs,
+    );
+
+    const staleQb = this.filesRepo.createQueryBuilder('f');
+    this.applyStaleFileFilter(staleQb);
+
+    const [fileAgg, staleFiles, eventAgg, dayRows, referencedKeys] =
+      await Promise.all([
+        this.filesRepo
+          .createQueryBuilder('f')
+          .select('COUNT(*)', 'totalFiles')
+          .addSelect('COALESCE(SUM(f.downloads), 0)', 'totalDownloads')
+          .addSelect(
+            'SUM(CASE WHEN f.isActive = true THEN 1 ELSE 0 END)',
+            'activeFiles',
+          )
+          .addSelect(
+            'SUM(CASE WHEN COALESCE(f.downloads, 0) = 0 THEN 1 ELSE 0 END)',
+            'neverDownloaded',
+          )
+          .getRawOne<{
+            totalFiles: string;
+            totalDownloads: string;
+            activeFiles: string;
+            neverDownloaded: string;
+          }>(),
+        staleQb.getCount(),
+        this.downloadEventsRepo
+          .createQueryBuilder('e')
+          .select(
+            'COUNT(*) FILTER (WHERE e.downloadedAt >= :fromUtc AND e.downloadedAt < :toUtc)',
+            'cur',
+          )
+          .addSelect(
+            comparePrev
+              ? 'COUNT(*) FILTER (WHERE e.downloadedAt >= :prevFromUtc AND e.downloadedAt < :prevToUtc)'
+              : '0',
+            'prev',
+          )
+          .addSelect(
+            'COUNT(*) FILTER (WHERE e.downloadedAt >= :todayStartUtc AND e.downloadedAt <= :nowUtc)',
+            'today',
+          )
+          .addSelect(
+            'COUNT(*) FILTER (WHERE e.downloadedAt >= :yesterdayStartUtc AND e.downloadedAt <= :yesterdaySameTimeUtc)',
+            'yesterdaySame',
+          )
+          .addSelect('MIN(e.downloadedAt)', 'since')
+          .setParameters({
+            fromUtc: range.fromUtc,
+            toUtc: range.toExclusiveUtc,
+            prevFromUtc: range.prevFromUtc,
+            prevToUtc: range.prevToExclusiveUtc,
+            todayStartUtc,
+            nowUtc: now,
+            yesterdayStartUtc,
+            yesterdaySameTimeUtc,
+          })
+          .getRawOne<{
+            cur: string;
+            prev: string;
+            today: string;
+            yesterdaySame: string;
+            since: Date | string | null;
+          }>(),
+        this.downloadEventsRepo
+          .createQueryBuilder('e')
+          .select("(e.downloadedAt AT TIME ZONE 'Asia/Tehran')::date", 'day')
+          .addSelect('COUNT(*)', 'count')
+          .where('e.downloadedAt >= :fromUtc AND e.downloadedAt < :toUtc', {
+            fromUtc: range.fromUtc,
+            toUtc: range.toExclusiveUtc,
+          })
+          .groupBy('day')
+          .orderBy('count', 'DESC')
+          .limit(1)
+          .getRawMany<{ day: string | Date; count: string }>(),
+        this.getReferencedFileKeysSet(),
+      ]);
+
+    const totalFiles = Number(fileAgg?.totalFiles) || 0;
+    let orphanFiles = totalFiles;
+    let orphanWithDownloads = 0;
+    let referencedZeroDownloads = 0;
+    let inactiveReferencedFiles = 0;
+
+    if (referencedKeys.size > 0) {
+      const refList = [...referencedKeys];
+      const refAgg = await this.filesRepo
+        .createQueryBuilder('f')
+        .select(
+          'SUM(CASE WHEN f.key NOT IN (:...refList) THEN 1 ELSE 0 END)',
+          'orphanFiles',
+        )
+        .addSelect(
+          'SUM(CASE WHEN f.key NOT IN (:...refList) AND COALESCE(f.downloads, 0) > 0 THEN 1 ELSE 0 END)',
+          'orphanWithDownloads',
+        )
+        .addSelect(
+          'SUM(CASE WHEN f.key IN (:...refList) AND COALESCE(f.downloads, 0) = 0 THEN 1 ELSE 0 END)',
+          'referencedZeroDownloads',
+        )
+        .addSelect(
+          'SUM(CASE WHEN f.key IN (:...refList) AND f.isActive = false THEN 1 ELSE 0 END)',
+          'inactiveReferencedFiles',
+        )
+        .setParameter('refList', refList)
+        .getRawOne<{
+          orphanFiles: string;
+          orphanWithDownloads: string;
+          referencedZeroDownloads: string;
+          inactiveReferencedFiles: string;
+        }>();
+      orphanFiles = Number(refAgg?.orphanFiles) || 0;
+      orphanWithDownloads = Number(refAgg?.orphanWithDownloads) || 0;
+      referencedZeroDownloads = Number(refAgg?.referencedZeroDownloads) || 0;
+      inactiveReferencedFiles = Number(refAgg?.inactiveReferencedFiles) || 0;
+    } else if (totalFiles > 0) {
+      orphanWithDownloads = await this.filesRepo
+        .createQueryBuilder('f')
+        .where('COALESCE(f.downloads, 0) > 0')
+        .getCount();
+    }
+
+    const downloadsInRange = Number(eventAgg?.cur) || 0;
+    const prevDownloads = comparePrev ? Number(eventAgg?.prev) || 0 : null;
+    const peakRow = dayRows[0];
+    const peakDay =
+      peakRow && Number(peakRow.count) > 0
+        ? {
+            date: normalizeSqlDay(peakRow.day),
+            count: Number(peakRow.count) || 0,
+          }
+        : null;
+    const since = eventAgg?.since;
+
+    return {
+      from: range.from,
+      to: range.to,
+      prevFrom: comparePrev ? range.prevFrom : null,
+      prevTo: comparePrev ? range.prevTo : null,
+      downloadsInRange,
+      prevDownloads,
+      changePercent:
+        prevDownloads != null
+          ? calcChangePercent(downloadsInRange, prevDownloads)
+          : null,
+      dailyAverage: Math.round(downloadsInRange / Math.max(1, range.days)),
+      peakDay,
+      todayDownloads: Number(eventAgg?.today) || 0,
+      yesterdaySameTimeDownloads: Number(eventAgg?.yesterdaySame) || 0,
+      totalDownloadsLifetime: Number(fileAgg?.totalDownloads) || 0,
+      totalFiles,
+      activeFiles: Number(fileAgg?.activeFiles) || 0,
+      staleFiles,
+      neverDownloaded: Number(fileAgg?.neverDownloaded) || 0,
+      orphanFiles,
+      orphanWithDownloads,
+      referencedZeroDownloads,
+      inactiveReferencedFiles,
+      eventTrackingSince:
+        since instanceof Date
+          ? since.toISOString()
+          : since
+            ? new Date(String(since)).toISOString()
+            : null,
+    };
+  }
+
+  async getDownloadsTrend(
+    query: DownloadsTrendQueryDto,
+  ): Promise<DownloadsTrendResponse> {
+    const range = resolveDownloadDateRange({ from: query.from, to: query.to });
+    const bucket: TrendBucket = query.bucket ?? 'day';
+    const comparePrev = query.compare !== 'none';
+    const points = await this.buildTrendForKeys(
+      null,
+      range,
+      bucket,
+      comparePrev,
+    );
+    return {
+      from: range.from,
+      to: range.to,
+      prevFrom: comparePrev ? range.prevFrom : null,
+      prevTo: comparePrev ? range.prevTo : null,
+      bucket,
+      points,
+    };
+  }
+
+  async getDownloadsHeatmap(
+    query: DownloadsRangeQueryDto,
+  ): Promise<DownloadsHeatmapResponse> {
+    const range = resolveDownloadDateRange({ from: query.from, to: query.to });
+    const rows = await this.downloadEventsRepo
+      .createQueryBuilder('e')
+      .select(
+        "EXTRACT(DOW FROM (e.downloadedAt AT TIME ZONE 'Asia/Tehran'))::int",
+        'dow',
+      )
+      .addSelect(
+        "EXTRACT(HOUR FROM (e.downloadedAt AT TIME ZONE 'Asia/Tehran'))::int",
+        'hour',
+      )
+      .addSelect('COUNT(*)', 'count')
+      .where('e.downloadedAt >= :fromUtc AND e.downloadedAt < :toUtc', {
+        fromUtc: range.fromUtc,
+        toUtc: range.toExclusiveUtc,
+      })
+      .groupBy('dow')
+      .addGroupBy('hour')
+      .getRawMany<{
+        dow: string | number;
+        hour: string | number;
+        count: string;
+      }>();
+
+    const grid = new Map<string, number>();
+    for (const r of rows) {
+      const day = pgDowToPersianDay(Number(r.dow) || 0);
+      const hour = Math.max(0, Math.min(23, Number(r.hour) || 0));
+      grid.set(day + ':' + hour, Number(r.count) || 0);
+    }
+
+    const cells: { day: number; hour: number; count: number }[] = [];
+    let maxCount = 0;
+    let peak: { day: number; hour: number; count: number } | null = null;
+    for (let day = 0; day < 7; day++) {
+      for (let hour = 0; hour < 24; hour++) {
+        const count = grid.get(day + ':' + hour) ?? 0;
+        cells.push({ day, hour, count });
+        if (count > maxCount) {
+          maxCount = count;
+          peak = { day, hour, count };
+        }
+      }
+    }
+
+    return {
+      from: range.from,
+      to: range.to,
+      cells,
+      maxCount,
+      peak: maxCount > 0 ? peak : null,
+    };
+  }
+
+  private async buildPackDownloadStatsRows(
+    range: ResolvedDownloadDateRange,
+  ): Promise<PackDownloadStatRow[]> {
+    const [packs, itemsRaw, rangeCounts] = await Promise.all([
+      this.packsRepo.find({ order: { createdAt: 'DESC' } }),
+      this.packItemsRepo
+        .createQueryBuilder('i')
+        .leftJoin('i.file', 'f')
+        .select('i.packId', 'pack_id')
+        .addSelect('i.fileKey', 'file_key')
+        .addSelect('f.downloads', 'downloads')
+        .addSelect('f.lastAccessed', 'last_accessed')
+        .getRawMany<{
+          pack_id: string;
+          file_key: string;
+          downloads: number | string | null;
+          last_accessed: Date | string | null;
+        }>(),
+      this.loadFileKeyEventRangeCounts(range, true),
+    ]);
+    const linkedBySlug = await this.linkedAnimesBySlug(
+      packs.map((p) => p.slug),
+    );
+
+    const keysByPack = new Map<string, Set<string>>();
+    const lifetimeByPack = new Map<string, number>();
+    const lastByPack = new Map<string, Date>();
+
+    for (const row of itemsRaw) {
+      const pid = row.pack_id;
+      const key = String(row.file_key ?? '').trim();
+      if (!pid || !key) continue;
+      let set = keysByPack.get(pid);
+      if (!set) {
+        set = new Set();
+        keysByPack.set(pid, set);
+      }
+      if (set.has(key)) continue;
+      set.add(key);
+      lifetimeByPack.set(
+        pid,
+        (lifetimeByPack.get(pid) ?? 0) + (Number(row.downloads) || 0),
+      );
+      if (row.last_accessed) {
+        const dt =
+          row.last_accessed instanceof Date
+            ? row.last_accessed
+            : new Date(String(row.last_accessed));
+        const curLast = lastByPack.get(pid);
+        if (!curLast || dt > curLast) lastByPack.set(pid, dt);
+      }
+    }
+
+    return packs.map((p) => {
+      const set = keysByPack.get(p.id) ?? new Set<string>();
+      let cur = 0;
+      let prev = 0;
+      for (const k of set) {
+        const c = rangeCounts.get(k);
+        if (!c) continue;
+        cur += c.cur;
+        prev += c.prev;
+      }
+      return {
+        pack_id: p.id,
+        slug: p.slug,
+        title: p.title,
+        is_active: p.isActive,
+        file_count: set.size,
+        downloads_in_range: cur,
+        prev_downloads: prev,
+        change_percent: calcChangePercent(cur, prev),
+        total_downloads: lifetimeByPack.get(p.id) ?? 0,
+        last_accessed: lastByPack.get(p.id)?.toISOString() ?? null,
+        linked_animes: linkedBySlug.get(p.slug.toLowerCase()) ?? [],
+      };
+    });
+  }
+
+  async listPackDownloadStats(
+    query: ListPackDownloadStatsQueryDto,
+  ): Promise<{ items: PackDownloadStatRow[]; total: number }> {
+    const page = query.page && query.page > 0 ? query.page : 1;
+    const limit = query.limit && query.limit > 0 ? query.limit : 25;
+    const range = resolveDownloadDateRange({ from: query.from, to: query.to });
+    let rows = await this.buildPackDownloadStatsRows(range);
+
+    const search = String(query.search ?? '')
+      .trim()
+      .toLowerCase();
+    if (search) {
+      const linkSlug = extractPackSlugFromSearch(search);
+      rows = rows.filter((r) =>
+        linkSlug
+          ? r.slug.toLowerCase() === linkSlug
+          : r.title.toLowerCase().includes(search) ||
+            r.slug.toLowerCase().includes(search) ||
+            r.linked_animes.some((a) =>
+              String(a.title ?? '')
+                .toLowerCase()
+                .includes(search),
+            ),
+      );
+    }
+
+    const dir = query.sortDir === 'asc' ? 1 : -1;
+    const sortBy = query.sortBy ?? 'downloads_range';
+    rows.sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === 'title') cmp = a.title.localeCompare(b.title, 'fa');
+      else if (sortBy === 'files') cmp = a.file_count - b.file_count;
+      else if (sortBy === 'downloads')
+        cmp = a.total_downloads - b.total_downloads;
+      else if (sortBy === 'last_accessed') {
+        cmp =
+          (a.last_accessed ? Date.parse(a.last_accessed) : 0) -
+          (b.last_accessed ? Date.parse(b.last_accessed) : 0);
+      } else {
+        cmp = a.downloads_in_range - b.downloads_in_range;
+      }
+      return cmp * dir;
+    });
+
+    const total = rows.length;
+    return {
+      items: rows.slice((page - 1) * limit, page * limit),
+      total,
+    };
+  }
+
+  async exportPackDownloadStatsCsv(
+    query: ListPackDownloadStatsQueryDto,
+  ): Promise<string> {
+    const { items } = await this.listPackDownloadStats({
+      ...query,
+      page: 1,
+      limit: 500,
+    });
+    const header = [
+      'pack_id',
+      'slug',
+      'title',
+      'is_active',
+      'file_count',
+      'downloads_in_range',
+      'prev_downloads',
+      'change_percent',
+      'total_downloads',
+      'last_accessed',
+    ];
+    const rows = items.map((r) =>
+      [
+        r.pack_id,
+        r.slug,
+        r.title,
+        r.is_active,
+        r.file_count,
+        r.downloads_in_range,
+        r.prev_downloads,
+        r.change_percent ?? '',
+        r.total_downloads,
+        r.last_accessed ?? '',
+      ]
+        .map((cell) => this.escapeCsvCell(cell))
+        .join(','),
+    );
+    return '\uFEFF' + header.join(',') + '\n' + rows.join('\n');
+  }
+
+  async getDownloadsTop(
+    query: DownloadsTopQueryDto,
+  ): Promise<DownloadsTopResponse> {
+    const kind = query.kind ?? 'anime';
+    const limit = query.limit ?? 7;
+    const range = resolveDownloadDateRange({ from: query.from, to: query.to });
+
+    if (kind === 'anime') {
+      const { listRows } = await this.buildAnimeDownloadIndex(range);
+      const items = [...listRows]
+        .filter((r) => (r.downloads_in_range ?? 0) > 0)
+        .sort(
+          (a, b) => (b.downloads_in_range ?? 0) - (a.downloads_in_range ?? 0),
+        )
+        .slice(0, limit)
+        .map((r) => ({
+          id: r.anime_id,
+          label: r.anime_title,
+          sublabel: r.anime_title_romaji ?? null,
+          slug: r.anime_slug,
+          downloads: r.downloads_in_range ?? 0,
+          prev_downloads: r.prev_downloads ?? 0,
+          change_percent: r.change_percent ?? null,
+        }));
+      return { kind, from: range.from, to: range.to, items };
+    }
+
+    if (kind === 'pack') {
+      const rows = await this.buildPackDownloadStatsRows(range);
+      const items = rows
+        .filter((r) => r.downloads_in_range > 0)
+        .sort((a, b) => b.downloads_in_range - a.downloads_in_range)
+        .slice(0, limit)
+        .map((r) => ({
+          id: r.pack_id,
+          label: r.title,
+          sublabel: r.slug,
+          slug: r.slug,
+          downloads: r.downloads_in_range,
+          prev_downloads: r.prev_downloads,
+          change_percent: r.change_percent,
+        }));
+      return { kind, from: range.from, to: range.to, items };
+    }
+
+    const rangeCounts = await this.loadFileKeyEventRangeCounts(range, true);
+    const topKeys = [...rangeCounts.entries()]
+      .filter(([, v]) => v.cur > 0)
+      .sort((a, b) => b[1].cur - a[1].cur)
+      .slice(0, limit);
+    const files =
+      topKeys.length > 0
+        ? await this.filesRepo.find({
+            where: { key: In(topKeys.map(([k]) => k)) },
+          })
+        : [];
+    const fileMap = new Map(files.map((f) => [f.key, f]));
+    const items: DownloadsTopItem[] = topKeys.map(([key, v]) => {
+      const f = fileMap.get(key);
+      return {
+        id: key,
+        label: f?.fileName?.trim() || key,
+        sublabel: key,
+        slug: null,
+        downloads: v.cur,
+        prev_downloads: v.prev,
+        change_percent: calcChangePercent(v.cur, v.prev),
+      };
+    });
+    return { kind, from: range.from, to: range.to, items };
   }
 }
