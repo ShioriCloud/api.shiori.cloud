@@ -4,8 +4,19 @@ import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { PortalAuthGuard } from '../portal-auth/portal-auth.guard';
 import { ProductionReviewController } from './production-review.controller';
-import { FindOperator } from 'typeorm';
-import type { AutomationJob, SubtitleSubmission } from '../../entities';
+import { DataSource, FindOperator, Table } from 'typeorm';
+import {
+  Anime,
+  AnimeAutomationConfig,
+  AnimeSourceProfile,
+  AutomationJob,
+  AutomationJobEvent,
+  SubtitleSubmission,
+} from '../../entities';
+import { AutomationAdminController } from './automation-admin.controller';
+import { setTimeout as pause } from 'node:timers/promises';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { tap } from 'rxjs';
 import type { AutomationJobState } from '../../entities/automation-job.entity';
 import { AutomationBotController } from './automation-bot.controller';
 import { AutomationService } from './automation.service';
@@ -266,184 +277,380 @@ function fixture() {
 // No application bootstrap, dotenv, Telegram client, worker, or scheduler.
 (process.env.SHIORI_TEL_BOT_ROOT ? it : it.skip)(
   'accepts tel-bot channel posts over loopback HTTP through private preview delivery',
-  async () => {
-    const root = resolve(process.env.SHIORI_TEL_BOT_ROOT!);
-    const configPath = require.resolve(resolve(root, 'config.js'));
-    const statusPath = require.resolve(
-      resolve(root, 'src/services/automationStatusService.js'),
-    );
-    const f = fixture();
-    const auth = randomUUID();
-    const secret = randomUUID();
-    const config = {
-      get: (name: string) =>
-        (
-          ({
-            ...settings,
-            'bot.apiToken': auth,
-            SHIORI_WORKER_REVIEW_SECRET: secret,
-          }) as Record<string, string>
-        )[name],
-    };
-    Object.assign(f.review, { config });
-    const moduleRef = await Test.createTestingModule({
-      controllers: [AutomationBotController, ProductionReviewController],
-      providers: [
-        { provide: AutomationService, useValue: f.api },
-        { provide: ProductionReviewService, useValue: f.review },
-        { provide: ConfigService, useValue: config },
-      ],
-    })
-      .overrideGuard(PortalAuthGuard)
-      .useValue({ canActivate: () => false })
-      .compile();
-    const app = moduleRef.createNestApplication({ logger: false });
-    app.setGlobalPrefix('api/v1');
-    const env = process.env;
-    const nativeFetch = global.fetch;
-    const status = jest.fn();
-    const sent = jest.fn();
-    try {
-      await app.listen(0, '127.0.0.1');
-      const origin = await app.getUrl();
-      const base = origin + '/api/v1/bot/automation/';
-      const responses: [string, number][] = [];
-      global.fetch = async (input, init) => {
-        const url = String(input);
-        if (!url.startsWith(base) || new URL(url).origin !== origin)
-          throw new Error('Only the local automation controller is allowed');
-        const response = await nativeFetch(url, { ...init, redirect: 'error' });
-        responses.push([url.slice(base.length), response.status]);
-        return response;
-      };
-      process.env = {
-        ...env,
-        SHIORI_API_URL: origin,
-        BOT_API_TOKEN: auth,
-        AUTOMATION_TEST_MODE: 'false',
-      };
-      jest.doMock(configPath, () => ({
-        SUBTITLE_CHANNEL_ID: post.telegram_chat_id,
-      }));
-      jest.doMock(statusPath, () => ({ syncJobLiveStatusFromDto: status }));
-      const { routeSubtitleChannel } = require(
-        resolve(root, 'src/services/subtitleIntakeService.js'),
-      );
-      const intake = (id: number, caption: string) =>
-        routeSubtitleChannel({
-          chat: { id: Number(post.telegram_chat_id) },
-          telegram: { sendMessage: sent },
-          channelPost: {
-            message_id: id,
-            caption,
-            document: {
-              file_name: 'Series - 03 [Shiori].ass',
-              file_id: 'file-' + id,
-              file_unique_id: 'unique-' + id,
-              file_size: 128,
-              mime_type: 'text/plain',
-            },
-          },
-        });
-      expect((await fetch(base + 'jobs/claim')).status).toBe(401);
-      await intake(17, '#test');
-      expect(status).not.toHaveBeenCalled();
-      await intake(18, '');
-      await intake(18, '');
-      expect(responses.slice(1)).toEqual([
-        ['test-submissions', 201],
-        ['subtitle-submissions', 201],
-        ['subtitle-submissions', 201],
-      ]);
-      expect(f.subs.rows.size).toBe(2);
-      expect(f.jobs.rows.size).toBe(2);
-      expect(
-        [...f.subs.rows.values()].map((s) => s.extractedMeta?.file_unique_id),
-      ).toEqual(['unique-17', 'unique-18']);
-      expect(status).toHaveBeenCalledTimes(2);
-      const request = async (
-        path: string,
-        body?: object,
-        code = body ? 201 : 200,
-      ) => {
-        const response = await fetch(base + path, {
-          method: body ? 'POST' : 'GET',
-          headers: {
-            'x-bot-token': auth,
-            ...(path.startsWith('reviews/')
-              ? { 'x-review-secret': secret }
-              : {}),
-            'content-type': 'application/json',
-          },
-          body: body ? JSON.stringify(body) : undefined,
-        });
-        expect(response.status).toBe(code);
-        return response.json();
-      };
-      for (const test of [true, false]) {
-        const { items } = await request(
-          'jobs/claim?workerId=local&test_mode=' + test,
-        );
-        expect(items).toMatchObject([
-          {
-            test_mode: test,
-            episode_number: 3,
-            subtitle: { telegram_file_id: test ? 'file-17' : 'file-18' },
-          },
-        ]);
-        const id = items[0].id;
-        const linked = await f.archive(id, test, (job: string, body: object) =>
-          request('jobs/' + job + '/progress', body),
-        );
-        expect((await linked()).job.state).toBe(
-          test ? 'TEST_COMPLETED' : 'DRAFT_QUEUED',
-        );
-        const { item } = await request('reviews/claim', { worker: 'reviewer' });
-        if (test) {
-          expect(item).toBeNull();
-          continue;
-        }
-        expect(item).toMatchObject({
-          job_id: id,
-          phase: 'preview',
-          test_channel: settings.PREMIUM_TEST_CHANNEL,
-        });
-        const receipt = {
-          worker: 'reviewer',
-          review_id: item.review_id,
-          phase: 'preview',
-          channel_id: item.test_channel,
-          message_id: 42,
-          photo_id: '123',
-        };
-        const delivered = 'reviews/' + id + '/delivered';
-        await request(
-          delivered,
-          { ...receipt, channel_id: settings.PREMIUM_PUBLISH_CHANNEL },
-          409,
-        );
-        expect(f.jobs.rows.get(id)?.state).toBe('DRAFT_QUEUED');
-        await request(delivered, receipt);
-        await request(delivered, receipt, 409);
-        expect(f.jobs.rows.get(id)?.state).toBe('AWAITING_APPROVAL');
-        expect(
-          (await request('reviews/claim', { worker: 'reviewer' })).item,
-        ).toBeNull();
-      }
-      expect(f.render).toHaveBeenCalledTimes(2);
-      expect(f.upload).toHaveBeenCalledTimes(2);
-      expect(f.notify).not.toHaveBeenCalled();
-      expect(sent).not.toHaveBeenCalled();
-    } finally {
-      process.env = env;
-      global.fetch = nativeFetch;
-      jest.dontMock(configPath);
-      jest.dontMock(statusPath);
-      await app.close();
-    }
-  },
+  () => exerciseHttp(),
   20000,
 );
+
+(process.env.SHIORI_HTTP_PG_TEST === '1' ? it : it.skip)(
+  'recovers disconnected LINKED over HTTP with concurrent PostgreSQL retries',
+  async () => {
+    if (!process.env.SHIORI_TEL_BOT_ROOT)
+      throw new Error('Set SHIORI_TEL_BOT_ROOT');
+    const { withIsolatedPostgres } =
+      await import('../../../scripts/test-automation-pg');
+    await withIsolatedPostgres(exerciseHttp, 4);
+  },
+  60000,
+);
+
+async function exerciseHttp(db?: DataSource) {
+  const root = resolve(process.env.SHIORI_TEL_BOT_ROOT!);
+  const configPath = require.resolve(resolve(root, 'config.js'));
+  const statusPath = require.resolve(
+    resolve(root, 'src/services/automationStatusService.js'),
+  );
+  const f = fixture();
+  const auth = randomUUID();
+  const secret = randomUUID();
+  const config = {
+    get: (name: string) =>
+      (
+        ({
+          ...settings,
+          'bot.apiToken': auth,
+          SHIORI_WORKER_REVIEW_SECRET: secret,
+        }) as Record<string, string>
+      )[name],
+  };
+  Object.assign(f.review, { config });
+  const portal = randomUUID();
+  let api = f.api;
+  if (db) {
+    const runner = db.createQueryRunner();
+    try {
+      for (const entity of [
+        Anime,
+        AnimeAutomationConfig,
+        AnimeSourceProfile,
+        SubtitleSubmission,
+        AutomationJob,
+        AutomationJobEvent,
+      ]) {
+        await runner.createTable(
+          Table.create(db.getMetadata(entity), db.driver),
+          false,
+          false,
+          false,
+        );
+      }
+    } finally {
+      await runner.release();
+    }
+    const anime = await db.getRepository(Anime).save({ title: 'Series' });
+    await db
+      .getRepository(AnimeAutomationConfig)
+      .save({ animeId: anime.id, status: 'active' });
+    api = new AutomationService(
+      db.getRepository(Anime),
+      db.getRepository(AnimeAutomationConfig),
+      db.getRepository(AnimeSourceProfile),
+      db.getRepository(AutomationJob),
+      db.getRepository(AutomationJobEvent),
+      db.getRepository(SubtitleSubmission),
+      { createFromEpisode: f.render } as unknown as ConstructorParameters<
+        typeof AutomationService
+      >[6],
+      config as unknown as ConfigService,
+    );
+    Object.assign(f.review, { db });
+  }
+  const state = async (id: string) =>
+    db
+      ? (await db.getRepository(AutomationJob).findOneByOrFail({ id })).state
+      : f.jobs.rows.get(id)?.state;
+  const moduleRef = await Test.createTestingModule({
+    controllers: [
+      AutomationBotController,
+      ProductionReviewController,
+      AutomationAdminController,
+    ],
+    providers: [
+      { provide: AutomationService, useValue: api },
+      { provide: ProductionReviewService, useValue: f.review },
+      { provide: ConfigService, useValue: config },
+    ],
+  })
+    .overrideGuard(PortalAuthGuard)
+    .useValue({
+      canActivate: (context: import('@nestjs/common').ExecutionContext) =>
+        context.switchToHttp().getRequest().headers['x-portal-token'] ===
+        portal,
+    })
+    .compile();
+  const app = moduleRef.createNestApplication({ logger: false });
+  app.setGlobalPrefix('api/v1');
+  let disconnect: (() => void) | undefined;
+  let dropAck = false;
+  let committedState: string | undefined;
+  if (db)
+    app.useGlobalInterceptors({
+      intercept(context, next) {
+        const http = context.switchToHttp();
+        return next.handle().pipe(
+          tap((result) => {
+            if (dropAck && http.getRequest().body?.state === 'LINKED') {
+              dropAck = false;
+              committedState = result.job.state;
+              http.getResponse<ServerResponse>().destroy();
+            }
+          }),
+        );
+      },
+    });
+  if (db)
+    app.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
+      if (req.url?.endsWith('/progress')) disconnect = () => res.destroy();
+      next();
+    });
+  const env = process.env;
+  const nativeFetch = global.fetch;
+  const status = jest.fn();
+  const sent = jest.fn();
+  try {
+    await app.listen(0, '127.0.0.1');
+    const origin = await app.getUrl();
+    const base = origin + '/api/v1/bot/automation/';
+    const admin = origin + '/api/v1/automation/jobs/';
+    const responses: [string, number][] = [];
+    global.fetch = async (input, init) => {
+      const url = String(input);
+      if (
+        !(url.startsWith(base) || url.startsWith(admin)) ||
+        new URL(url).origin !== origin
+      )
+        throw new Error('Only the local automation controller is allowed');
+      const response = await nativeFetch(url, { ...init, redirect: 'error' });
+      responses.push([url.slice(base.length), response.status]);
+      return response;
+    };
+    process.env = {
+      ...env,
+      SHIORI_API_URL: origin,
+      BOT_API_TOKEN: auth,
+      AUTOMATION_TEST_MODE: 'false',
+    };
+    jest.doMock(configPath, () => ({
+      SUBTITLE_CHANNEL_ID: post.telegram_chat_id,
+    }));
+    jest.doMock(statusPath, () => ({ syncJobLiveStatusFromDto: status }));
+    let routeSubtitleChannel!: (ctx: object) => Promise<boolean>;
+    jest.isolateModules(() => {
+      routeSubtitleChannel = require(
+        resolve(root, 'src/services/subtitleIntakeService.js'),
+      ).routeSubtitleChannel;
+    });
+    const intake = (id: number, caption: string) =>
+      routeSubtitleChannel({
+        chat: { id: Number(post.telegram_chat_id) },
+        telegram: { sendMessage: sent },
+        channelPost: {
+          message_id: id,
+          caption,
+          document: {
+            file_name: 'Series - 03 [Shiori].ass',
+            file_id: 'file-' + id,
+            file_unique_id: 'unique-' + id,
+            file_size: 128,
+            mime_type: 'text/plain',
+          },
+        },
+      });
+    expect((await fetch(base + 'jobs/claim')).status).toBe(401);
+    await intake(17, '#test');
+    expect(status).not.toHaveBeenCalled();
+    await intake(18, '');
+    await intake(18, '');
+    expect(responses.slice(1)).toEqual([
+      ['test-submissions', 201],
+      ['subtitle-submissions', 201],
+      ['subtitle-submissions', 201],
+    ]);
+    const subs = db
+      ? await db.getRepository(SubtitleSubmission).find()
+      : [...f.subs.rows.values()];
+    expect(
+      db ? await db.getRepository(AutomationJob).count() : f.jobs.rows.size,
+    ).toBe(2);
+    expect(subs.map((s) => s.extractedMeta?.file_unique_id).sort()).toEqual([
+      'unique-17',
+      'unique-18',
+    ]);
+    expect(status).toHaveBeenCalledTimes(2);
+    const request = async (
+      path: string,
+      body?: object,
+      code = body ? 201 : 200,
+    ) => {
+      const response = await fetch(base + path, {
+        method: body ? 'POST' : 'GET',
+        headers: {
+          'x-bot-token': auth,
+          ...(path.startsWith('reviews/') ? { 'x-review-secret': secret } : {}),
+          'content-type': 'application/json',
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      expect(response.status).toBe(code);
+      return response.json();
+    };
+    for (const test of [true, false]) {
+      const { items } = await request(
+        'jobs/claim?workerId=local&test_mode=' + test,
+      );
+      expect(items).toMatchObject([
+        {
+          test_mode: test,
+          episode_number: 3,
+          subtitle: { telegram_file_id: test ? 'file-17' : 'file-18' },
+        },
+      ]);
+      const id = items[0].id;
+      let progressStatus = 201;
+      const linked = await f.archive(id, test, (job: string, body: object) =>
+        request('jobs/' + job + '/progress', body, progressStatus),
+      );
+      const expected = test ? 'TEST_COMPLETED' : 'DRAFT_QUEUED';
+      if (!db) expect((await linked()).job.state).toBe(expected);
+      else {
+        // Simulate process interruption after persistence but before rendering.
+        const before = f.render.mock.calls.length;
+        const boundary = api as unknown as {
+          queueLinkedDraft: () => Promise<never>;
+        };
+        const fault = jest
+          .spyOn(boundary, 'queueLinkedDraft')
+          .mockImplementationOnce(async () => {
+            disconnect!();
+            throw new Error('Injected interruption after LINKED');
+          });
+        try {
+          await expect(linked()).rejects.toThrow(/fetch failed/i);
+        } finally {
+          fault.mockRestore();
+        }
+        expect(await state(id)).toBe('LINKED');
+        const checkRecovery = async (persisted: string) => {
+          expect((await request('jobs/' + id)).job).toMatchObject({
+            id,
+            state: persisted,
+            download_link: link,
+            test_mode: test,
+          });
+          const poll = await request(
+            'jobs/claim?workerId=local&test_mode=' + test,
+          );
+          expect(poll.items).toHaveLength(0);
+        };
+        await checkRecovery('LINKED');
+        expect(f.render).toHaveBeenCalledTimes(before);
+        let blocked = false;
+        f.render.mockImplementationOnce(async () => {
+          // Third connection observes the losing request blocked on the winner.
+          for (let attempt = 0; attempt < 100; attempt++) {
+            const [row] = await db.query(`SELECT EXISTS (
+                SELECT 1 FROM pg_stat_activity waiting
+                JOIN pg_stat_activity holder ON holder.pid = ANY(pg_blocking_pids(waiting.pid))
+                WHERE waiting.datname=current_database() AND waiting.wait_event_type='Lock'
+                AND waiting.query ILIKE '%AutomationJob%' AND holder.query ILIKE '%AutomationJob%'
+              ) AS blocked`);
+            if (row.blocked) {
+              blocked = true;
+              break;
+            }
+            await pause(10);
+          }
+          return { preview: 'Series 03', poster: { media_id: randomUUID() } };
+        });
+        const retry = async () => {
+          const response = await fetch(admin + id + '/retry', {
+            method: 'POST',
+            headers: { 'x-portal-token': portal },
+          });
+          expect(response.status).toBe(201);
+          return response.json();
+        };
+        // Lose the worker ACK after the transaction commits. The admin
+        // response must still report the single persisted result.
+        dropAck = true;
+        committedState = undefined;
+        const [, manager] = await Promise.all([
+          expect(linked()).rejects.toThrow(/fetch failed/i),
+          retry(),
+        ]);
+        expect(blocked).toBe(true);
+        expect([committedState, manager.state]).toEqual([expected, expected]);
+        await checkRecovery(expected);
+        progressStatus = 400;
+        const replay = await linked();
+        expect(replay).toMatchObject({
+          message: test
+            ? 'Test completion is server managed'
+            : 'Publication is server managed',
+        });
+        const saved = await db
+          .getRepository(AutomationJob)
+          .findOneByOrFail({ id });
+        expect(saved).toMatchObject({
+          state: expected,
+          downloadLink: link,
+          archiveFileKey: 'fixture',
+        });
+        expect(Boolean(saved.progress.publication)).toBe(!test);
+        const events = db.getRepository(AutomationJobEvent);
+        expect(await events.countBy({ jobId: id, toState: 'LINKED' })).toBe(1);
+        expect(
+          await events.countBy({
+            jobId: id,
+            fromState: 'LINKED',
+            toState: expected,
+          }),
+        ).toBe(1);
+        expect(f.render).toHaveBeenCalledTimes(before + 1);
+      }
+      const { item } = await request('reviews/claim', { worker: 'reviewer' });
+      if (test) {
+        expect(item).toBeNull();
+        continue;
+      }
+      expect(item).toMatchObject({
+        job_id: id,
+        phase: 'preview',
+        test_channel: settings.PREMIUM_TEST_CHANNEL,
+      });
+      const receipt = {
+        worker: 'reviewer',
+        review_id: item.review_id,
+        phase: 'preview',
+        channel_id: item.test_channel,
+        message_id: 42,
+        photo_id: '123',
+      };
+      const delivered = 'reviews/' + id + '/delivered';
+      await request(
+        delivered,
+        { ...receipt, channel_id: settings.PREMIUM_PUBLISH_CHANNEL },
+        409,
+      );
+      expect(await state(id)).toBe('DRAFT_QUEUED');
+      await request(delivered, receipt);
+      await request(delivered, receipt, 409);
+      expect(await state(id)).toBe('AWAITING_APPROVAL');
+      expect(
+        (await request('reviews/claim', { worker: 'reviewer' })).item,
+      ).toBeNull();
+    }
+    expect(f.render).toHaveBeenCalledTimes(2);
+    expect(f.upload).toHaveBeenCalledTimes(2);
+    expect(f.notify).not.toHaveBeenCalled();
+    expect(sent).not.toHaveBeenCalled();
+  } finally {
+    process.env = env;
+    global.fetch = nativeFetch;
+    jest.dontMock(configPath);
+    jest.dontMock(statusPath);
+    await app.close();
+  }
+}
 
 it('replays a lost intake response and delivers exactly one private preview', async () => {
   const f = fixture();

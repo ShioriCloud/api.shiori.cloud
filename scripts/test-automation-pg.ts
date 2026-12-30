@@ -133,7 +133,10 @@ async function exercise(a: QueryRunner, b: QueryRunner) {
   }
 }
 
-async function main() {
+export async function withIsolatedPostgres(
+  runTest: (db: DataSource) => Promise<void>,
+  connections = 2,
+) {
   const root = mkdtempSync(join(tmpdir(), 'shiori-locks-'));
   const dir = join(root, 'data'),
     pw = join(root, 'init.pw');
@@ -173,7 +176,11 @@ async function main() {
       join(__dirname, '../src/entities/*.entity.ts').replace(/\\/g, '/'),
     ],
     uuidExtension: 'pgcrypto',
-    extra: { max: 2, statement_timeout: 5000, connectionTimeoutMillis: 4000 },
+    extra: {
+      max: connections,
+      statement_timeout: 5000,
+      connectionTimeoutMillis: 4000,
+    },
   });
   const ctl = (...args: string[]) => run('pg_ctl', '-D', dir, '-w', ...args);
   ctl(
@@ -185,6 +192,19 @@ async function main() {
   );
   try {
     await db.initialize();
+    await runTest(db);
+  } finally {
+    try {
+      if (db.isInitialized) await db.destroy();
+    } finally {
+      ctl('stop', '-m', 'fast');
+      console.log('Stopped isolated PostgreSQL', port);
+    }
+  }
+}
+
+if (require.main === module)
+  withIsolatedPostgres(async (db) => {
     const a = db.createQueryRunner(),
       b = db.createQueryRunner();
     try {
@@ -195,20 +215,11 @@ async function main() {
         await q.release();
       }
     }
-  } finally {
-    try {
-      if (db.isInitialized) await db.destroy();
-    } finally {
-      ctl('stop', '-m', 'fast');
-      console.log('Stopped isolated PostgreSQL', port);
-    }
-  }
-}
-main().catch((error) => {
-  console.error(
-    error.name,
-    error.code,
-    error.message.split('\n')[0].slice(0, 180),
-  );
-  process.exitCode = 1;
-});
+  }).catch((error) => {
+    console.error(
+      error.name,
+      error.code,
+      error.message.split('\n')[0].slice(0, 180),
+    );
+    process.exitCode = 1;
+  });
