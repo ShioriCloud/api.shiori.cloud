@@ -411,6 +411,13 @@ async function exerciseHttp(db?: DataSource) {
     const origin = await app.getUrl();
     const base = origin + '/api/v1/bot/automation/';
     const admin = origin + '/api/v1/automation/jobs/';
+    // Load only the HTTP adapter. Never start the worker or load its config.
+    const adapter =
+      db && process.env.SHIORI_WORKER_ROOT
+        ? require(
+            resolve(process.env.SHIORI_WORKER_ROOT, 'src/automationApi.js'),
+          )
+        : null;
     const responses: [string, number][] = [];
     global.fetch = async (input, init) => {
       const url = String(input);
@@ -506,8 +513,20 @@ async function exerciseHttp(db?: DataSource) {
       ]);
       const id = items[0].id;
       let progressStatus = 201;
+      let useAdapter = false;
       const linked = await f.archive(id, test, (job: string, body: object) =>
-        request('jobs/' + job + '/progress', body, progressStatus),
+        useAdapter
+          ? adapter.progressJobWithRetry(
+              {
+                apiBaseUrl: origin,
+                botApiToken: auth,
+                testMode: test,
+                apiRetryBaseMs: 1,
+              },
+              job,
+              body,
+            )
+          : request('jobs/' + job + '/progress', body, progressStatus),
       );
       const expected = test ? 'TEST_COMPLETED' : 'DRAFT_QUEUED';
       if (!db) expect((await linked()).job.state).toBe(expected);
@@ -573,10 +592,30 @@ async function exerciseHttp(db?: DataSource) {
         // response must still report the single persisted result.
         dropAck = true;
         committedState = undefined;
-        const [, manager] = await Promise.all([
-          expect(linked()).rejects.toThrow(/fetch failed/i),
+        useAdapter = Boolean(adapter);
+        const [worker, manager] = await Promise.all([
+          adapter
+            ? linked()
+            : expect(linked()).rejects.toThrow(/fetch failed/i),
           retry(),
         ]);
+        if (adapter) {
+          expect(worker).toMatchObject({
+            ok: true,
+            job: { id, state: expected, test_mode: test },
+          });
+          // A delayed duplicate gets HTTP 400. Only a matching GET may confirm it.
+          const start = responses.length;
+          expect(await linked()).toMatchObject({
+            ok: true,
+            job: { id, state: expected },
+          });
+          expect(responses.slice(start)).toEqual([
+            ['jobs/' + id + '/progress', 400],
+            ['jobs/' + id, 200],
+          ]);
+          useAdapter = false;
+        }
         expect(blocked).toBe(true);
         expect([committedState, manager.state]).toEqual([expected, expected]);
         await checkRecovery(expected);
