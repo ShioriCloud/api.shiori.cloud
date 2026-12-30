@@ -1,4 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { ConfigService } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
+import { PortalAuthGuard } from '../portal-auth/portal-auth.guard';
+import { ProductionReviewController } from './production-review.controller';
 import { FindOperator } from 'typeorm';
 import type { AutomationJob, SubtitleSubmission } from '../../entities';
 import type { AutomationJobState } from '../../entities/automation-job.entity';
@@ -7,7 +12,7 @@ import { AutomationService } from './automation.service';
 import { ProductionReviewService } from './production-review.service';
 
 // Wire shapes from tel-bot/subtitleIntakeService and softsub-worker/jobRunner.
-// No credentials, filesystem uploads, network, real clock waits or database.
+// In-memory services. Only the opt-in tel-bot test opens a loopback listener.
 const post = {
   telegram_chat_id: '-100111',
   telegram_message_id: 17,
@@ -217,7 +222,11 @@ function fixture() {
     archive_file_key: 'fixture',
     download_link: link,
   }));
-  async function archive(id: string, test = false) {
+  async function archive(
+    id: string,
+    test = false,
+    progress: AutomationBotController['progress'] = bot.progress.bind(bot),
+  ) {
     const steps: AutomationJobState[] = [
       'SEARCHING',
       'DOWNLOAD_QUEUED',
@@ -228,11 +237,10 @@ function fixture() {
       'READY_FOR_ARCHIVE',
       'ARCHIVING',
     ];
-    for (const state of steps)
-      await bot.progress(id, { state, test_mode: test });
+    for (const state of steps) await progress(id, { state, test_mode: test });
     const receipt = upload();
     return () =>
-      bot.progress(id, {
+      progress(id, {
         state: 'LINKED',
         ...receipt,
         test_mode: test,
@@ -253,6 +261,189 @@ function fixture() {
     notify,
   };
 }
+
+// Opt in with SHIORI_TEL_BOT_ROOT pointing at the local tel-bot checkout.
+// No application bootstrap, dotenv, Telegram client, worker, or scheduler.
+(process.env.SHIORI_TEL_BOT_ROOT ? it : it.skip)(
+  'accepts tel-bot channel posts over loopback HTTP through private preview delivery',
+  async () => {
+    const root = resolve(process.env.SHIORI_TEL_BOT_ROOT!);
+    const configPath = require.resolve(resolve(root, 'config.js'));
+    const statusPath = require.resolve(
+      resolve(root, 'src/services/automationStatusService.js'),
+    );
+    const f = fixture();
+    const auth = randomUUID();
+    const secret = randomUUID();
+    const config = {
+      get: (name: string) =>
+        (
+          ({
+            ...settings,
+            'bot.apiToken': auth,
+            SHIORI_WORKER_REVIEW_SECRET: secret,
+          }) as Record<string, string>
+        )[name],
+    };
+    Object.assign(f.review, { config });
+    const moduleRef = await Test.createTestingModule({
+      controllers: [AutomationBotController, ProductionReviewController],
+      providers: [
+        { provide: AutomationService, useValue: f.api },
+        { provide: ProductionReviewService, useValue: f.review },
+        { provide: ConfigService, useValue: config },
+      ],
+    })
+      .overrideGuard(PortalAuthGuard)
+      .useValue({ canActivate: () => false })
+      .compile();
+    const app = moduleRef.createNestApplication({ logger: false });
+    app.setGlobalPrefix('api/v1');
+    const env = process.env;
+    const nativeFetch = global.fetch;
+    const status = jest.fn();
+    const sent = jest.fn();
+    try {
+      await app.listen(0, '127.0.0.1');
+      const origin = await app.getUrl();
+      const base = origin + '/api/v1/bot/automation/';
+      const responses: [string, number][] = [];
+      global.fetch = async (input, init) => {
+        const url = String(input);
+        if (!url.startsWith(base) || new URL(url).origin !== origin)
+          throw new Error('Only the local automation controller is allowed');
+        const response = await nativeFetch(url, { ...init, redirect: 'error' });
+        responses.push([url.slice(base.length), response.status]);
+        return response;
+      };
+      process.env = {
+        ...env,
+        SHIORI_API_URL: origin,
+        BOT_API_TOKEN: auth,
+        AUTOMATION_TEST_MODE: 'false',
+      };
+      jest.doMock(configPath, () => ({
+        SUBTITLE_CHANNEL_ID: post.telegram_chat_id,
+      }));
+      jest.doMock(statusPath, () => ({ syncJobLiveStatusFromDto: status }));
+      const { routeSubtitleChannel } = require(
+        resolve(root, 'src/services/subtitleIntakeService.js'),
+      );
+      const intake = (id: number, caption: string) =>
+        routeSubtitleChannel({
+          chat: { id: Number(post.telegram_chat_id) },
+          telegram: { sendMessage: sent },
+          channelPost: {
+            message_id: id,
+            caption,
+            document: {
+              file_name: 'Series - 03 [Shiori].ass',
+              file_id: 'file-' + id,
+              file_unique_id: 'unique-' + id,
+              file_size: 128,
+              mime_type: 'text/plain',
+            },
+          },
+        });
+      expect((await fetch(base + 'jobs/claim')).status).toBe(401);
+      await intake(17, '#test');
+      expect(status).not.toHaveBeenCalled();
+      await intake(18, '');
+      await intake(18, '');
+      expect(responses.slice(1)).toEqual([
+        ['test-submissions', 201],
+        ['subtitle-submissions', 201],
+        ['subtitle-submissions', 201],
+      ]);
+      expect(f.subs.rows.size).toBe(2);
+      expect(f.jobs.rows.size).toBe(2);
+      expect(
+        [...f.subs.rows.values()].map((s) => s.extractedMeta?.file_unique_id),
+      ).toEqual(['unique-17', 'unique-18']);
+      expect(status).toHaveBeenCalledTimes(2);
+      const request = async (
+        path: string,
+        body?: object,
+        code = body ? 201 : 200,
+      ) => {
+        const response = await fetch(base + path, {
+          method: body ? 'POST' : 'GET',
+          headers: {
+            'x-bot-token': auth,
+            ...(path.startsWith('reviews/')
+              ? { 'x-review-secret': secret }
+              : {}),
+            'content-type': 'application/json',
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        expect(response.status).toBe(code);
+        return response.json();
+      };
+      for (const test of [true, false]) {
+        const { items } = await request(
+          'jobs/claim?workerId=local&test_mode=' + test,
+        );
+        expect(items).toMatchObject([
+          {
+            test_mode: test,
+            episode_number: 3,
+            subtitle: { telegram_file_id: test ? 'file-17' : 'file-18' },
+          },
+        ]);
+        const id = items[0].id;
+        const linked = await f.archive(id, test, (job: string, body: object) =>
+          request('jobs/' + job + '/progress', body),
+        );
+        expect((await linked()).job.state).toBe(
+          test ? 'TEST_COMPLETED' : 'DRAFT_QUEUED',
+        );
+        const { item } = await request('reviews/claim', { worker: 'reviewer' });
+        if (test) {
+          expect(item).toBeNull();
+          continue;
+        }
+        expect(item).toMatchObject({
+          job_id: id,
+          phase: 'preview',
+          test_channel: settings.PREMIUM_TEST_CHANNEL,
+        });
+        const receipt = {
+          worker: 'reviewer',
+          review_id: item.review_id,
+          phase: 'preview',
+          channel_id: item.test_channel,
+          message_id: 42,
+          photo_id: '123',
+        };
+        const delivered = 'reviews/' + id + '/delivered';
+        await request(
+          delivered,
+          { ...receipt, channel_id: settings.PREMIUM_PUBLISH_CHANNEL },
+          409,
+        );
+        expect(f.jobs.rows.get(id)?.state).toBe('DRAFT_QUEUED');
+        await request(delivered, receipt);
+        await request(delivered, receipt, 409);
+        expect(f.jobs.rows.get(id)?.state).toBe('AWAITING_APPROVAL');
+        expect(
+          (await request('reviews/claim', { worker: 'reviewer' })).item,
+        ).toBeNull();
+      }
+      expect(f.render).toHaveBeenCalledTimes(2);
+      expect(f.upload).toHaveBeenCalledTimes(2);
+      expect(f.notify).not.toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+    } finally {
+      process.env = env;
+      global.fetch = nativeFetch;
+      jest.dontMock(configPath);
+      jest.dontMock(statusPath);
+      await app.close();
+    }
+  },
+  20000,
+);
 
 it('replays a lost intake response and delivers exactly one private preview', async () => {
   const f = fixture();
