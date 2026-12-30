@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
@@ -293,6 +296,45 @@ function fixture() {
   60000,
 );
 
+// A fresh Node process for every phase. Only the receipt module is loaded.
+// The temporary API credential crosses stdin, never the command line or journal.
+async function receiptProcess(cfg: object, job: object, body?: object) {
+  const script = `
+    const {submitLinked,recoverLinked}=require('./src/linkedRecovery');
+    const {cfg,job,body}=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+    const send=global.fetch;
+    global.fetch=async (url,options)=>{
+      if(url.origin!==cfg.apiBaseUrl || url.hostname!=='127.0.0.1') process.exit(2);
+      try { return await send(url,{...options,redirect:'error'}); }
+      catch(err) {
+        if(body && err.cause?.code==='UND_ERR_SOCKET') process.exit(71);
+        throw err;
+      }
+    };
+    (async()=>{
+      if(body) await submitLinked(cfg,job,body);
+      else console.log((await recoverLinked(cfg)).size);
+    })().catch(()=>process.exit(3));
+  `;
+  const child = spawn(process.execPath, ['-e', script], {
+    cwd: resolve(process.env.SHIORI_WORKER_ROOT!),
+    windowsHide: true,
+    timeout: 12000,
+    env: { SystemRoot: process.env.SystemRoot },
+  });
+  let output = '';
+  child.stdout.on('data', (data) => {
+    output += data;
+  });
+  const done = new Promise<number | null>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  child.stdin.end(JSON.stringify({ cfg, job, body }));
+  expect(await done).toBe(body ? 71 : 0);
+  return output.trim();
+}
+
 async function exerciseHttp(db?: DataSource) {
   const root = resolve(process.env.SHIORI_TEL_BOT_ROOT!);
   const configPath = require.resolve(resolve(root, 'config.js'));
@@ -512,21 +554,36 @@ async function exerciseHttp(db?: DataSource) {
         },
       ]);
       const id = items[0].id;
+      const restartCfg = adapter
+        ? {
+            apiBaseUrl: origin,
+            botApiToken: auth,
+            workerId: 'local',
+            testMode: test,
+            apiRetryBaseMs: 1,
+            paths: {
+              state: await mkdtemp(resolve(tmpdir(), 'shiori-receipt-')),
+            },
+          }
+        : null;
+      let interrupt = Boolean(restartCfg);
       let progressStatus = 201;
       let useAdapter = false;
       const linked = await f.archive(id, test, (job: string, body: object) =>
-        useAdapter
-          ? adapter.progressJobWithRetry(
-              {
-                apiBaseUrl: origin,
-                botApiToken: auth,
-                testMode: test,
-                apiRetryBaseMs: 1,
-              },
-              job,
-              body,
-            )
-          : request('jobs/' + job + '/progress', body, progressStatus),
+        interrupt && 'state' in body && body.state === 'LINKED'
+          ? receiptProcess(restartCfg!, items[0], body)
+          : useAdapter
+            ? adapter.progressJobWithRetry(
+                {
+                  apiBaseUrl: origin,
+                  botApiToken: auth,
+                  testMode: test,
+                  apiRetryBaseMs: 1,
+                },
+                job,
+                body,
+              )
+            : request('jobs/' + job + '/progress', body, progressStatus),
       );
       const expected = test ? 'TEST_COMPLETED' : 'DRAFT_QUEUED';
       if (!db) expect((await linked()).job.state).toBe(expected);
@@ -543,8 +600,10 @@ async function exerciseHttp(db?: DataSource) {
             throw new Error('Injected interruption after LINKED');
           });
         try {
-          await expect(linked()).rejects.toThrow(/fetch failed/i);
+          if (restartCfg) await linked();
+          else await expect(linked()).rejects.toThrow(/fetch failed/i);
         } finally {
+          interrupt = false;
           fault.mockRestore();
         }
         expect(await state(id)).toBe('LINKED');
@@ -594,16 +653,14 @@ async function exerciseHttp(db?: DataSource) {
         committedState = undefined;
         useAdapter = Boolean(adapter);
         const [worker, manager] = await Promise.all([
-          adapter
-            ? linked()
+          restartCfg
+            ? receiptProcess(restartCfg, items[0])
             : expect(linked()).rejects.toThrow(/fetch failed/i),
           retry(),
         ]);
-        if (adapter) {
-          expect(worker).toMatchObject({
-            ok: true,
-            job: { id, state: expected, test_mode: test },
-          });
+        if (restartCfg) {
+          expect(worker).toBe('1');
+          expect(await receiptProcess(restartCfg, items[0])).toBe('0');
           // A delayed duplicate gets HTTP 400. Only a matching GET may confirm it.
           const start = responses.length;
           expect(await linked()).toMatchObject({
