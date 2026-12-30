@@ -1185,7 +1185,21 @@ export class AutomationService {
           };
         }
       }
-      return this.retriggerExistingSubmission(existing);
+      // Telegram can replay a post after a lost response. Only explicit
+      // retry or a new submission may initiate another run.
+      const job = await this.jobRepo.findOne({
+        where: { subtitleSubmissionId: existing.id },
+        order: { createdAt: 'DESC' },
+      });
+      return {
+        ok: true as const,
+        duplicate: true as const,
+        submission: this.toSubmissionDto(existing),
+        job: job && !isTest(job) ? this.toJobDto(job) : null,
+        ...(existing.animeId && existing.episodeNumber
+          ? {}
+          : { needs_review: true, reason: 'anime_or_episode_unresolved' }),
+      };
     }
 
     let animeId = String(body.anime_id ?? body.animeId ?? '').trim() || null;
@@ -1820,151 +1834,6 @@ export class AutomationService {
       escalated += 1;
     }
     return { ok: true as const, checked: rows.length, escalated, minutes };
-  }
-
-  /**
-   * Re-processing the same channel post: restart (or resume) and bump live TG card.
-   */
-  private async retriggerExistingSubmission(submission: SubtitleSubmission) {
-    const animeId = String(submission.animeId ?? '').trim();
-    const episodeNumber = Number(submission.episodeNumber);
-    if (!animeId || !Number.isFinite(episodeNumber) || episodeNumber <= 0) {
-      return {
-        ok: true as const,
-        duplicate: true as const,
-        submission: this.toSubmissionDto(submission),
-        job: null,
-        needs_review: true as const,
-        reason: 'anime_or_episode_unresolved',
-      };
-    }
-
-    const anime = await this.requireAnime(animeId);
-    let job =
-      (await this.jobRepo.findOne({
-        where: { subtitleSubmissionId: submission.id },
-        order: { createdAt: 'DESC' },
-      })) ??
-      (await this.jobRepo.findOne({
-        where: {
-          idempotencyKey: Not(Like('test:%')),
-          animeId,
-          episodeNumber,
-          state: In([
-            'ELIGIBLE',
-            'SEARCHING',
-            'WAITING_FOR_RELEASE',
-            'AWAITING_SELECTION',
-            'DOWNLOAD_QUEUED',
-            'DOWNLOADING',
-            'DOWNLOADED',
-            'WAITING_FOR_SUBTITLE',
-            'MUXING',
-            'READY_FOR_ARCHIVE',
-            'AWAITING_MANUAL_ARCHIVE',
-            'ARCHIVING',
-            'LINKED',
-            'DRAFT_QUEUED',
-            'AWAITING_APPROVAL',
-            'NEEDS_REVIEW',
-            'FAILED',
-          ]),
-        },
-        order: { updatedAt: 'DESC' },
-      }));
-
-    if (job) {
-      if (job.progress?.publication)
-        throw new BadRequestException('Keep publication history');
-      // Includes PUBLISHED/CANCELLED — force a fresh ELIGIBLE run on the same row
-      // (createJobFromSubtitle would no-op on the existing idempotency key).
-      job = await this.resetJobToEligible(
-        job,
-        submission.id,
-        'پست ساب دوباره ارسال شد',
-      );
-    } else {
-      const created = await this.createJobFromSubtitle(
-        animeId,
-        episodeNumber,
-        submission.id,
-        'ELIGIBLE',
-        'subtitle re-posted',
-      );
-      job = created.job;
-      if (job.state !== 'ELIGIBLE') {
-        job = await this.resetJobToEligible(
-          job,
-          submission.id,
-          'پست ساب دوباره ارسال شد',
-        );
-      }
-    }
-
-    job = await this.queueLiveStatus(job, {
-      message: 'پست ساب دوباره ارسال شد — اجرای مجدد از اول',
-    });
-
-    return {
-      ok: true as const,
-      duplicate: true as const,
-      restarted: true as const,
-      submission: this.toSubmissionDto(submission),
-      job: this.toJobDto(job, anime),
-    };
-  }
-
-  /** Clear download/mux fields and park job at ELIGIBLE for a fresh worker run. */
-  private async resetJobToEligible(
-    job: AutomationJob,
-    submissionId: string,
-    message: string,
-  ) {
-    const from = job.state;
-    const prevLive = (job.progress?.tg_live ?? {}) as Record<string, unknown>;
-    const keepMessages =
-      prevLive.messages && typeof prevLive.messages === 'object'
-        ? prevLive.messages
-        : {};
-
-    job.state = 'ELIGIBLE';
-    job.subtitleSubmissionId = submissionId;
-    job.selectedMagnet = null;
-    job.selectedReleaseName = null;
-    job.torrentHash = null;
-    job.downloadPath = null;
-    job.outputPath = null;
-    job.outputFileName = null;
-    job.archiveFileKey = null;
-    job.downloadLink = null;
-    job.draftId = null;
-    job.releaseCandidates = [];
-    job.errorMessage = null;
-    job.errorCode = null;
-    job.claimedAt = null;
-    job.claimedBy = null;
-    job.attemptCount = (job.attemptCount ?? 0) + 1;
-    job.progress = {
-      tg_live: {
-        html: String(prevLive.html ?? ''),
-        rev: Number(prevLive.rev) || 0,
-        delivered_rev: Number(prevLive.delivered_rev) || 0,
-        messages: keepMessages,
-      },
-    };
-    job.updatedAt = new Date();
-    const saved = await this.jobRepo.save(job);
-    await this.eventRepo.save(
-      this.eventRepo.create({
-        jobId: saved.id,
-        fromState: from,
-        toState: 'ELIGIBLE',
-        message,
-        meta: { submission_id: submissionId, restarted: true },
-      }),
-    );
-    await this.touchConfigJob(job.animeId, Number(job.episodeNumber));
-    return saved;
   }
 
   private async createJobFromSubtitle(

@@ -302,6 +302,12 @@ it.each([true, false])(
         download_link: link,
       },
     });
+    if (!test) {
+      await expect(f.bot.ingestSubtitle(post)).resolves.toMatchObject({
+        duplicate: true,
+        job: { id: job.id, state: 'NEEDS_REVIEW', download_link: link },
+      });
+    }
     await expect(f.api.retryJob(job.id)).resolves.toMatchObject({
       state: test ? 'TEST_COMPLETED' : 'DRAFT_QUEUED',
       error_code: null,
@@ -351,15 +357,30 @@ describe('known recovery gaps (change expectations when fixing)', () => {
     expect(f.upload).toHaveBeenCalledTimes(1);
     expect(f.render).toHaveBeenCalledTimes(1);
   });
+});
 
-  it('redelivery can restart a cancelled job', async () => {
-    const f = fixture();
-    await f.bot.ingestSubtitle(post);
-    const [job] = (await f.claim()).items;
-    await f.api.cancelJob(job.id);
-    expect(f.jobs.rows.get(job.id)?.state).toBe('CANCELLED');
-    await expect(f.bot.ingestSubtitle(post)).resolves.toMatchObject({
-      job: { id: job.id, state: 'ELIGIBLE' },
-    });
+it('keeps a cancelled test out of both queues after a mode change', async () => {
+  const f = fixture();
+  await f.bot.ingestTest(post);
+  const [job] = (await f.claim(true)).items;
+  await f.api.cancelJob(job.id);
+  await expect(f.bot.ingestTest(post)).rejects.toThrow('Duplicate test');
+  await expect(f.bot.ingestSubtitle(post)).rejects.toThrow('Duplicate test');
+  expect(f.jobs.rows.get(job.id)?.state).toBe('CANCELLED');
+  expect((await f.claim(true)).items).toHaveLength(0);
+  expect((await f.claim(false)).items).toHaveLength(0);
+});
+
+it('keeps a cancelled job out of the queue on redelivery', async () => {
+  const f = fixture();
+  await f.bot.ingestSubtitle(post);
+  const [job] = (await f.claim()).items;
+  await f.api.cancelJob(job.id);
+  expect(f.jobs.rows.get(job.id)?.state).toBe('CANCELLED');
+  await expect(f.bot.ingestSubtitle(post)).resolves.toMatchObject({
+    duplicate: true,
+    job: { id: job.id, state: 'CANCELLED' },
   });
+  expect((await f.claim()).items).toHaveLength(0);
+  expect(f.jobs.rows.size).toBe(1);
 });
