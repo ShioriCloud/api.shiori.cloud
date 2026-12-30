@@ -310,6 +310,7 @@ export class AnimeAdminController {
     @Query('limit') limit?: string,
     @Query('sortBy') sortBy?: string,
     @Query('sortOrder') sortOrder?: 'ASC' | 'DESC',
+    @Query('image') image?: string,
   ) {
     return this.animeAdminService.listGenres({
       search,
@@ -317,6 +318,7 @@ export class AnimeAdminController {
       limit: limit ? Number(limit) : undefined,
       sortBy,
       sortOrder,
+      image,
     });
   }
 
@@ -333,8 +335,8 @@ export class AnimeAdminController {
   @Delete('genres/:id')
   @UseGuards(PortalFullAdminGuard)
   async deleteGenre(@Param('id') id: string) {
-    await this.animeAdminService.deleteGenre({ id });
-    return { ok: true };
+    const result = await this.animeAdminService.deleteGenre({ id });
+    return { ok: true, ...result };
   }
 
   @Get('studios')
@@ -367,8 +369,8 @@ export class AnimeAdminController {
   @Delete('studios/:id')
   @UseGuards(PortalFullAdminGuard)
   async deleteStudio(@Param('id') id: string) {
-    await this.animeAdminService.deleteStudio(id);
-    return { ok: true };
+    const result = await this.animeAdminService.deleteStudio(id);
+    return { ok: true, ...result };
   }
 
   @Put('anime/:animeId/studios')
@@ -390,6 +392,7 @@ export class AnimeAdminController {
     @Query('limit') limit?: string,
     @Query('sortBy') sortBy?: string,
     @Query('sortOrder') sortOrder?: 'ASC' | 'DESC',
+    @Query('status') status?: string,
   ) {
     return this.animeAdminService.listTranslators({
       search,
@@ -397,6 +400,7 @@ export class AnimeAdminController {
       limit: limit ? Number(limit) : undefined,
       sortBy,
       sortOrder,
+      status,
     });
   }
 
@@ -416,8 +420,8 @@ export class AnimeAdminController {
   @Delete('translators/:id')
   @UseGuards(PortalFullAdminGuard)
   async deleteTranslator(@Param('id') id: string) {
-    await this.animeAdminService.deleteTranslator(id);
-    return { ok: true };
+    const result = await this.animeAdminService.deleteTranslator(id);
+    return { ok: true, ...result };
   }
 
   @Get('anime/:animeId/subtitles')

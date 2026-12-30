@@ -57,6 +57,8 @@ type CatalogAdminListParams = {
   limit?: number;
   sortBy?: string;
   sortOrder?: 'ASC' | 'DESC';
+  image?: string;
+  status?: string;
 };
 
 @Injectable()
@@ -1629,7 +1631,7 @@ export class AnimeAdminService {
   }
 
   private async genreListSummary() {
-    const [total, withFa, withEn] = await Promise.all([
+    const [total, withFa, withEn, withoutImage] = await Promise.all([
       this.genreRepo.count(),
       this.genreRepo
         .createQueryBuilder('g')
@@ -1639,8 +1641,12 @@ export class AnimeAdminService {
         .createQueryBuilder('g')
         .where("g.name_en IS NOT NULL AND TRIM(g.name_en) <> ''")
         .getCount(),
+      this.genreRepo
+        .createQueryBuilder('g')
+        .where("g.image_url IS NULL OR TRIM(g.image_url) = ''")
+        .getCount(),
     ]);
-    return { total, withFa, withEn };
+    return { total, withFa, withEn, withoutImage };
   }
 
   private async studioListSummary() {
@@ -1684,12 +1690,19 @@ export class AnimeAdminService {
     const { paginate, page, limit, sortOrder } = this.catalogListPaging(query);
     const qb = this.genreRepo.createQueryBuilder('g');
     if (query?.search?.trim()) {
-      qb.where(
+      qb.andWhere(
         this.catalogSearch(['g.slug', 'g.alias', 'g.name_en', 'g.name_fa']),
         {
           term: query.search.trim(),
         },
       );
+    }
+
+    const imageFilter = query?.image?.trim().toLowerCase();
+    if (imageFilter === 'missing') {
+      qb.andWhere("(g.image_url IS NULL OR TRIM(g.image_url) = '')");
+    } else if (imageFilter === 'has') {
+      qb.andWhere("(g.image_url IS NOT NULL AND TRIM(g.image_url) <> '')");
     }
 
     const sortBy = query?.sortBy;
@@ -1700,6 +1713,11 @@ export class AnimeAdminService {
       );
     } else if (sortBy === 'slug') {
       qb.orderBy('g.slug', sortOrder);
+    } else if (sortBy === 'anime_count') {
+      qb.orderBy(
+        '(SELECT COUNT(DISTINCT l.anime_id) FROM anime_genres l WHERE l.genre_id = g.id)',
+        sortOrder,
+      ).addOrderBy('g.slug', 'ASC');
     } else if (sortBy === 'name_fa' || paginate) {
       qb.orderBy('g.nameFa', sortOrder, 'NULLS LAST').addOrderBy(
         'g.slug',
@@ -1789,7 +1807,11 @@ export class AnimeAdminService {
       ? await this.genreRepo.findOne({ where: { id: payload.id } })
       : await this.genreRepo.findOne({ where: { slug: String(payload.slug) } });
     if (!genre) throw new NotFoundException('Genre not found');
+    const unlinkedAnimeCount = await this.genreLinkRepo.count({
+      where: { genreId: genre.id },
+    });
     await this.genreRepo.remove(genre);
+    return { unlinked_anime_count: unlinkedAnimeCount };
   }
 
   async listStudios(params?: CatalogAdminListParams | string) {
@@ -1868,7 +1890,11 @@ export class AnimeAdminService {
   async deleteStudio(id: string) {
     const studio = await this.studioRepo.findOne({ where: { id } });
     if (!studio) throw new NotFoundException('Studio not found');
+    const unlinkedAnimeCount = await this.studioLinkRepo.count({
+      where: { studioId: studio.id },
+    });
     await this.studioRepo.remove(studio);
+    return { unlinked_anime_count: unlinkedAnimeCount };
   }
 
   async replaceAnimeStudios(animeIdOrSlug: string, slugs: string[]) {
@@ -1942,9 +1968,16 @@ export class AnimeAdminService {
     const { paginate, page, limit, sortOrder } = this.catalogListPaging(query);
     const qb = this.translatorRepo.createQueryBuilder('t');
     if (query?.search?.trim()) {
-      qb.where(this.catalogSearch(['t.slug', 't.alias', 't.name']), {
+      qb.andWhere(this.catalogSearch(['t.slug', 't.alias', 't.name']), {
         term: query.search.trim(),
       });
+    }
+
+    const statusFilter = query?.status?.trim().toLowerCase();
+    if (statusFilter === 'active') {
+      qb.andWhere('t.isActive = :isActive', { isActive: true });
+    } else if (statusFilter === 'inactive') {
+      qb.andWhere('t.isActive = :isActive', { isActive: false });
     }
 
     const sortBy = query?.sortBy;
@@ -2057,7 +2090,11 @@ export class AnimeAdminService {
   async deleteTranslator(id: string) {
     const t = await this.translatorRepo.findOne({ where: { id } });
     if (!t) throw new NotFoundException('Translator not found');
+    const unlinkedAnimeCount = await this.translatorLinkRepo.count({
+      where: { translatorId: t.id },
+    });
     await this.translatorRepo.remove(t);
+    return { unlinked_anime_count: unlinkedAnimeCount };
   }
 
   async listSubtitles(animeIdOrSlug: string) {
