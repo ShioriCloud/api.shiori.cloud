@@ -157,9 +157,9 @@ export class AutomationService {
       WHERE j.state IN ('FAILED', 'NEEDS_REVIEW', 'AWAITING_APPROVAL')
       GROUP BY j.state
     `);
-    const failures = queues.find(q => q.state === 'FAILED');
-    const reviews = queues.find(q => q.state === 'NEEDS_REVIEW');
-    const approvals = queues.find(q => q.state === 'AWAITING_APPROVAL');
+    const failures = queues.find((q) => q.state === 'FAILED');
+    const reviews = queues.find((q) => q.state === 'NEEDS_REVIEW');
+    const approvals = queues.find((q) => q.state === 'AWAITING_APPROVAL');
     const failed = failures?.total ?? 0;
     const needsReview = reviews?.total ?? 0;
     const awaitingArchive = await this.jobRepo.count({
@@ -177,10 +177,15 @@ export class AutomationService {
       })
       .getCount();
 
-    const overdue = await this.jobRepo.count({ where: {
-      state: 'WAITING_FOR_RELEASE',
-      progress: Raw(alias => `(${alias} ->> 'nyaa_wait_started_at')::bigint <= :cutoff`, { cutoff: Date.now() - 86400000 }),
-    } });
+    const overdue = await this.jobRepo.count({
+      where: {
+        state: 'WAITING_FOR_RELEASE',
+        progress: Raw(
+          (alias) => `(${alias} ->> 'nyaa_wait_started_at')::bigint <= :cutoff`,
+          { cutoff: Date.now() - 86400000 },
+        ),
+      },
+    });
     const needsAttention =
       overdue +
       needsReview +
@@ -344,7 +349,12 @@ export class AutomationService {
       (await this.profileRepo.findOne({ where: { animeId } })) ??
       (await this.ensureProfile(animeId, anime));
     return {
-      anime: { id: anime.id, slug: anime.slug, title: anime.title },
+      anime: {
+        id: anime.id,
+        slug: anime.slug,
+        title: anime.title ?? anime.titleRomaji,
+        poster_url: anime.coverImage ?? anime.featuredImage ?? null,
+      },
       config: this.toConfigDto(config, anime),
       source_profile: this.toProfileDto(profile),
       hints: await this.buildAutomationHints(animeId),
@@ -602,35 +612,41 @@ export class AutomationService {
   }) {
     const limit = Math.min(100, Math.max(1, opts.limit ?? 40));
     const offset = Math.max(0, opts.offset ?? 0);
-    const qb = this.jobRepo
-      .createQueryBuilder('j')
-      .leftJoinAndSelect('j.anime', 'a')
-      .orderBy('j.updatedAt', 'DESC')
-      .addOrderBy('j.id', 'DESC')
-      .take(limit)
-      .skip(offset);
-    if (opts.state) qb.andWhere('j.state = :state', { state: opts.state });
-    if (opts.mode && opts.mode !== 'all') {
-      if (!['live', 'test'].includes(opts.mode)) throw new BadRequestException('Invalid job mode');
-      qb.andWhere("(j.idempotency_key LIKE 'test:%') = :test", { test: opts.mode === 'test' });
+    if (
+      opts.mode &&
+      opts.mode !== 'all' &&
+      !['live', 'test'].includes(opts.mode)
+    ) {
+      throw new BadRequestException('Invalid job mode');
     }
-    const search = opts.search?.trim().replace(/[۰-۹٠-٩]/g, d => String(d.charCodeAt(0) & 15));
-    if (search) {
-      const fields = ['a.title', 'j.id::text', 'trim_scale(j.episode_number)::text', 'j.selected_release_name'];
-      qb.andWhere('(' + fields.map(field =>
-        `strpos(lower(translate(${field}, '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')), lower(:search)) > 0`
-      ).join(' OR ') + ')', { search });
+    if (
+      opts.scope &&
+      opts.scope !== 'all' &&
+      !['active', 'attention'].includes(opts.scope)
+    ) {
+      throw new BadRequestException('Invalid job scope');
     }
-    // Mirror jobProgress.ts before pagination, including publication overrides.
-    if (opts.scope && opts.scope !== 'all') {
-      if (!['active', 'attention'].includes(opts.scope)) throw new BadRequestException('Invalid job scope');
-      const states = ['AWAITING_APPROVAL'];
-      if (opts.scope === 'active') states.push(
-        'ELIGIBLE', 'WAITING_FOR_RELEASE', 'SEARCHING', 'DOWNLOAD_QUEUED', 'DOWNLOADING',
-        'DOWNLOADED', 'WAITING_FOR_SUBTITLE', 'ENCODING', 'MUXING', 'VALIDATING',
-        'READY_FOR_ARCHIVE', 'ARCHIVING', 'LINKED', 'DRAFT_QUEUED',
-      );
-      qb.andWhere(`(j.state IN (:...states) OR CASE
+    const search = opts.search
+      ?.trim()
+      .replace(/[۰-۹٠-٩]/g, (d) => String(d.charCodeAt(0) & 15));
+    const cutoff = Date.now() - 86400000;
+    const activeStates = [
+      'ELIGIBLE',
+      'WAITING_FOR_RELEASE',
+      'SEARCHING',
+      'DOWNLOAD_QUEUED',
+      'DOWNLOADING',
+      'DOWNLOADED',
+      'WAITING_FOR_SUBTITLE',
+      'ENCODING',
+      'MUXING',
+      'VALIDATING',
+      'READY_FOR_ARCHIVE',
+      'ARCHIVING',
+      'LINKED',
+      'DRAFT_QUEUED',
+    ];
+    const attentionExpr = `CASE
         WHEN jsonb_typeof(j.progress->'publication') = 'object' THEN
           j.progress #>> '{publication,phase}' = 'ready' OR j.progress #>> '{publication,notification}' = 'failed'
         WHEN j.state = 'WAITING_FOR_RELEASE' AND j.progress->>'nyaa_wait_started_at' ~ '^[0-9]+$'
@@ -638,12 +654,110 @@ export class AutomationService {
         WHEN j.state = 'SEARCHING' AND j.progress->>'nyaa_misses' ~ '^[0-9]+$'
           THEN (j.progress->>'nyaa_misses')::numeric >= 3
         ELSE j.state IN ('AWAITING_SELECTION','NEEDS_REVIEW','AWAITING_MANUAL_ARCHIVE','FAILED','WAITING_FOR_SUBTITLE')
-      END)`, { states, cutoff: Date.now() - 86400000 });
+      END`;
+
+    const applyBase = (
+      builder: ReturnType<Repository<AutomationJob>['createQueryBuilder']>,
+    ) => {
+      if (opts.mode && opts.mode !== 'all') {
+        builder.andWhere("(j.idempotency_key LIKE 'test:%') = :test", {
+          test: opts.mode === 'test',
+        });
+      }
+      if (search) {
+        const fields = [
+          'a.title',
+          'j.id::text',
+          'trim_scale(j.episode_number)::text',
+          'j.selected_release_name',
+        ];
+        builder.andWhere(
+          '(' +
+            fields
+              .map(
+                (field) =>
+                  `strpos(lower(translate(${field}, '۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')), lower(:search)) > 0`,
+              )
+              .join(' OR ') +
+            ')',
+          { search },
+        );
+      }
+      if (opts.animeId) {
+        builder.andWhere('j.anime_id = :animeId', { animeId: opts.animeId });
+      }
+      return builder;
+    };
+
+    const qb = applyBase(
+      this.jobRepo
+        .createQueryBuilder('j')
+        .leftJoinAndSelect('j.anime', 'a')
+        .orderBy('j.updatedAt', 'DESC')
+        .addOrderBy('j.id', 'DESC')
+        .take(limit)
+        .skip(offset),
+    );
+    if (opts.state) qb.andWhere('j.state = :state', { state: opts.state });
+    // Mirror jobProgress.ts before pagination, including publication overrides.
+    if (opts.scope && opts.scope !== 'all') {
+      const states =
+        opts.scope === 'active'
+          ? ['AWAITING_APPROVAL', ...activeStates]
+          : ['AWAITING_APPROVAL'];
+      qb.andWhere(`(j.state IN (:...states) OR ${attentionExpr})`, {
+        states,
+        cutoff,
+      });
     }
-    if (opts.animeId)
-      qb.andWhere('j.anime_id = :animeId', { animeId: opts.animeId });
-    const [rows, total] = await qb.getManyAndCount();
-    return { total, items: rows.map((j) => this.toJobDto(j, j.anime)) };
+
+    const countsQb = applyBase(
+      this.jobRepo.createQueryBuilder('j').leftJoin('j.anime', 'a'),
+    )
+      .select('COUNT(*)', 'all')
+      .addSelect(
+        `COUNT(*) FILTER (WHERE j.state IN (:...activeWithApproval) OR ${attentionExpr})`,
+        'active',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE j.state = 'AWAITING_APPROVAL' OR ${attentionExpr})`,
+        'attention',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE j.state = 'AWAITING_APPROVAL')`,
+        'awaiting_approval',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE j.state IN (:...activeOnly))`,
+        'running',
+      )
+      .addSelect(`COUNT(*) FILTER (WHERE j.state = 'FAILED')`, 'failed')
+      .addSelect(`COUNT(*) FILTER (WHERE j.state = 'PUBLISHED')`, 'published')
+      .setParameters({
+        activeWithApproval: ['AWAITING_APPROVAL', ...activeStates],
+        activeOnly: activeStates,
+        cutoff,
+      });
+
+    const [[rows, total], rawCounts] = await Promise.all([
+      qb.getManyAndCount(),
+      countsQb.getRawOne<Record<string, string | number>>(),
+    ]);
+
+    const num = (k: string) => Number(rawCounts?.[k] ?? 0) || 0;
+    return {
+      total,
+      items: rows.map((j) => this.toJobDto(j, j.anime)),
+      counts: {
+        all: num('all'),
+        active: num('active'),
+        attention: num('attention'),
+        awaiting_approval: num('awaiting_approval'),
+        running: num('running'),
+        failed: num('failed'),
+        published: num('published'),
+      },
+    };
   }
 
   async getJob(id: string) {
@@ -658,17 +772,29 @@ export class AutomationService {
       take: 100,
     });
     // Progress updates can generate more than 100 events in the same state.
-    const transition = events.find(e => e.toState != null && e.fromState !== e.toState)
-      ?? (events.length === 100 ? await this.eventRepo.findOne({
-        where: { jobId: id, toState: Raw(alias => `${alias} IS NOT NULL AND ${alias} IS DISTINCT FROM "from_state"`) },
-        order: { createdAt: 'DESC', id: 'DESC' },
-      }) : null);
+    const transition =
+      events.find((e) => e.toState != null && e.fromState !== e.toState) ??
+      (events.length === 100
+        ? await this.eventRepo.findOne({
+            where: {
+              jobId: id,
+              toState: Raw(
+                (alias) =>
+                  `${alias} IS NOT NULL AND ${alias} IS DISTINCT FROM "from_state"`,
+              ),
+            },
+            order: { createdAt: 'DESC', id: 'DESC' },
+          })
+        : null);
     const profile = await this.profileRepo.findOne({
       where: { animeId: job.animeId },
     });
     return {
       job: this.toJobDto(job, job.anime),
-      state_changed_at: transition?.toState === job.state ? transition.createdAt?.toISOString() ?? null : null,
+      state_changed_at:
+        transition?.toState === job.state
+          ? (transition.createdAt?.toISOString() ?? null)
+          : null,
       events: events.reverse().map((e) => ({
         id: e.id,
         from_state: e.fromState,
@@ -694,11 +820,19 @@ export class AutomationService {
   ) {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
-    if(job.progress?.publication)throw new BadRequestException('Use review actions');
-    if (toState === 'TEST_COMPLETED' && (!isTest(job) || !opts.patch?.progress?.test_preview)) {
+    if (job.progress?.publication)
+      throw new BadRequestException('Use review actions');
+    if (
+      toState === 'TEST_COMPLETED' &&
+      (!isTest(job) || !opts.patch?.progress?.test_preview)
+    ) {
       throw new BadRequestException('Test preview required');
     }
-    if (isTest(job) && (['DRAFT_QUEUED', 'AWAITING_APPROVAL', 'PUBLISHED'].includes(toState) || opts.patch?.draftId)) {
+    if (
+      isTest(job) &&
+      (['DRAFT_QUEUED', 'AWAITING_APPROVAL', 'PUBLISHED'].includes(toState) ||
+        opts.patch?.draftId)
+    ) {
       throw new BadRequestException('Test jobs cannot publish');
     }
     if (!canTransition(job.state, toState)) {
@@ -717,8 +851,13 @@ export class AutomationService {
     if (toState === 'WAITING_FOR_RELEASE') {
       const next = opts.patch?.progress?.nyaa_next_at;
       const start = opts.patch?.progress?.nyaa_wait_started_at;
-      if (!Number.isSafeInteger(next) || !Number.isSafeInteger(start) ||
-          Number(start) <= 0 || Number(next) <= Number(start) || Number(next) > Date.now() + 3700000) {
+      if (
+        !Number.isSafeInteger(next) ||
+        !Number.isSafeInteger(start) ||
+        Number(start) <= 0 ||
+        Number(next) <= Number(start) ||
+        Number(next) > Date.now() + 3700000
+      ) {
         throw new BadRequestException('Invalid release schedule');
       }
       job.claimedAt = null;
@@ -773,7 +912,8 @@ export class AutomationService {
   async deleteJob(id: string) {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
-    if(job.progress?.publication)throw new BadRequestException('Keep publication history');
+    if (job.progress?.publication)
+      throw new BadRequestException('Keep publication history');
     await this.jobRepo.remove(job);
     return { ok: true as const, id };
   }
@@ -781,7 +921,8 @@ export class AutomationService {
   async retryJob(id: string) {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
-    if(job.progress?.publication)throw new BadRequestException('Use review actions');
+    if (job.progress?.publication)
+      throw new BadRequestException('Use review actions');
     // Recover older jobs left awaiting approval without a usable draft.
     if (job.state === 'AWAITING_APPROVAL' && !job.draftId && job.downloadLink) {
       await this.transitionJob(id, 'NEEDS_REVIEW', {
@@ -790,7 +931,11 @@ export class AutomationService {
       });
       return this.queueLinkedDraft(job, job.downloadLink);
     }
-    if (job.state === 'NEEDS_REVIEW' && job.errorCode === 'draft_failed' && job.downloadLink) {
+    if (
+      job.state === 'NEEDS_REVIEW' &&
+      job.errorCode === 'draft_failed' &&
+      job.downloadLink
+    ) {
       return this.queueLinkedDraft(job, job.downloadLink);
     }
     if (
@@ -816,11 +961,15 @@ export class AutomationService {
 
     if (job.state === 'WAITING_FOR_SUBTITLE' && job.downloadPath) {
       await this.jobRepo.save(job);
-      return this.transitionJob(id, 'MUXING', { message: 'retry subtitle lookup' });
+      return this.transitionJob(id, 'MUXING', {
+        message: 'retry subtitle lookup',
+      });
     }
     if (job.state === 'AWAITING_MANUAL_ARCHIVE' && job.outputPath) {
       await this.jobRepo.save(job);
-      return this.transitionJob(id, 'ARCHIVING', { message: 'retry archive upload' });
+      return this.transitionJob(id, 'ARCHIVING', {
+        message: 'retry archive upload',
+      });
     }
     const hadMagnet = Boolean(job.selectedMagnet?.trim());
     const forceResearch =
@@ -842,7 +991,8 @@ export class AutomationService {
         ...(job.progress ?? {}),
         nyaa_last_attempt_at: 0,
         nyaa_next_at: 0,
-        nyaa_misses: job.state === 'WAITING_FOR_RELEASE' ? job.progress?.nyaa_misses : 0,
+        nyaa_misses:
+          job.state === 'WAITING_FOR_RELEASE' ? job.progress?.nyaa_misses : 0,
       };
     } else {
       job.releaseCandidates = [];
@@ -868,9 +1018,13 @@ export class AutomationService {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
     if (
-      !['AWAITING_SELECTION', 'NEEDS_REVIEW', 'SEARCHING', 'WAITING_FOR_RELEASE', 'ELIGIBLE'].includes(
-        job.state,
-      )
+      ![
+        'AWAITING_SELECTION',
+        'NEEDS_REVIEW',
+        'SEARCHING',
+        'WAITING_FOR_RELEASE',
+        'ELIGIBLE',
+      ].includes(job.state)
     ) {
       throw new BadRequestException('Job not awaiting release selection');
     }
@@ -937,44 +1091,55 @@ export class AutomationService {
 
   private scoped(manager: import('typeorm').EntityManager) {
     return new AutomationService(
-        manager.getRepository(Anime), manager.getRepository(AnimeAutomationConfig),
-        manager.getRepository(AnimeSourceProfile), manager.getRepository(AutomationJob),
-        manager.getRepository(AutomationJobEvent), manager.getRepository(SubtitleSubmission),
-        this.channelDrafts, this.config,
-      );
+      manager.getRepository(Anime),
+      manager.getRepository(AnimeAutomationConfig),
+      manager.getRepository(AnimeSourceProfile),
+      manager.getRepository(AutomationJob),
+      manager.getRepository(AutomationJobEvent),
+      manager.getRepository(SubtitleSubmission),
+      this.channelDrafts,
+      this.config,
+    );
   }
 
   // ASS and ZIP can arrive as concurrent updates from separate bot instances.
   // Keep the lookup and all writes on one transaction-scoped connection.
-  async serializeIntake<T>(run: (service: AutomationService) => Promise<T>): Promise<T> {
-    return this.subRepo.manager.transaction(async manager => {
-      await manager.query("SELECT pg_advisory_xact_lock(hashtext('shiori.subtitle.intake'))");
+  async serializeIntake<T>(
+    run: (service: AutomationService) => Promise<T>,
+  ): Promise<T> {
+    return this.subRepo.manager.transaction(async (manager) => {
+      await manager.query(
+        "SELECT pg_advisory_xact_lock(hashtext('shiori.subtitle.intake'))",
+      );
       return run(this.scoped(manager));
     });
   }
 
-  async ingestSubtitleSubmission(body: {
-    telegram_chat_id?: string;
-    telegramChatId?: string;
-    telegram_message_id?: string | number;
-    telegramMessageId?: string | number;
-    telegram_file_id?: string;
-    telegramFileId?: string;
-    original_file_name?: string;
-    originalFileName?: string;
-    filename_title?: string;
-    filenameTitle?: string;
-    episode_number?: number;
-    episodeNumber?: number;
-    content_hash?: string;
-    contentHash?: string;
-    stored_path?: string;
-    storedPath?: string;
-    extracted_meta?: Record<string, unknown>;
-    extractedMeta?: Record<string, unknown>;
-    anime_id?: string;
-    animeId?: string;
-  }, testMode = false) {
+  async ingestSubtitleSubmission(
+    body: {
+      telegram_chat_id?: string;
+      telegramChatId?: string;
+      telegram_message_id?: string | number;
+      telegramMessageId?: string | number;
+      telegram_file_id?: string;
+      telegramFileId?: string;
+      original_file_name?: string;
+      originalFileName?: string;
+      filename_title?: string;
+      filenameTitle?: string;
+      episode_number?: number;
+      episodeNumber?: number;
+      content_hash?: string;
+      contentHash?: string;
+      stored_path?: string;
+      storedPath?: string;
+      extracted_meta?: Record<string, unknown>;
+      extractedMeta?: Record<string, unknown>;
+      anime_id?: string;
+      animeId?: string;
+    },
+    testMode = false,
+  ) {
     const chatId = String(
       body.telegram_chat_id ?? body.telegramChatId ?? '',
     ).trim();
@@ -995,10 +1160,18 @@ export class AutomationService {
     });
     if (existing) {
       if (testMode || existing.extractedMeta?.test_mode === true) {
-        throw new BadRequestException('Duplicate test submission. Use a new Telegram post.');
+        throw new BadRequestException(
+          'Duplicate test submission. Use a new Telegram post.',
+        );
       }
       if (existing.status === 'archived') {
-        return {ok:true as const, duplicate:true as const, submission:this.toSubmissionDto(existing), job:null, reason:'archived'};
+        return {
+          ok: true as const,
+          duplicate: true as const,
+          submission: this.toSubmissionDto(existing),
+          job: null,
+          reason: 'archived',
+        };
       }
       // A redelivered Telegram update must not reset a live or published job.
       if (existing.animeId && existing.episodeNumber) {
@@ -1024,7 +1197,10 @@ export class AutomationService {
     let matchNote: string | null = null;
 
     if (!animeId && filenameTitle) {
-      const resolved = await this.resolveAnimeByTitle(filenameTitle, sourceEpisode);
+      const resolved = await this.resolveAnimeByTitle(
+        filenameTitle,
+        sourceEpisode,
+      );
       if (resolved.anime) {
         animeId = resolved.anime.id;
         if ('localEpisode' in resolved && resolved.localEpisode != null) {
@@ -1051,7 +1227,11 @@ export class AutomationService {
           String(body.content_hash ?? body.contentHash ?? '').trim() || null,
         storedPath:
           String(body.stored_path ?? body.storedPath ?? '').trim() || null,
-        extractedMeta: { ...(body.extracted_meta ?? body.extractedMeta ?? {}), test_mode: testMode, source_episode: Number.isFinite(sourceEpisode) ? sourceEpisode : null },
+        extractedMeta: {
+          ...(body.extracted_meta ?? body.extractedMeta ?? {}),
+          test_mode: testMode,
+          source_episode: Number.isFinite(sourceEpisode) ? sourceEpisode : null,
+        },
         status:
           animeId && Number.isFinite(episodeNumber) ? 'matched' : 'ambiguous',
         matchNote,
@@ -1096,13 +1276,20 @@ export class AutomationService {
     } else if (opts.status && opts.status !== 'all') {
       qb.andWhere('s.status = :st', { st: opts.status });
     }
-    const inbox = opts.status === 'inbox'
-      ? await qb.clone().select('COUNT(*)::int', 'total')
-          .addSelect('MIN(s.createdAt)', 'oldest')
-          .orderBy().take(undefined).skip(undefined)
-          .getRawOne<{ total: number; oldest: Date | null }>()
-      : undefined;
-    const [rows, total] = inbox ? [await qb.getMany(), inbox.total] : await qb.getManyAndCount();
+    const inbox =
+      opts.status === 'inbox'
+        ? await qb
+            .clone()
+            .select('COUNT(*)::int', 'total')
+            .addSelect('MIN(s.createdAt)', 'oldest')
+            .orderBy()
+            .take(undefined)
+            .skip(undefined)
+            .getRawOne<{ total: number; oldest: Date | null }>()
+        : undefined;
+    const [rows, total] = inbox
+      ? [await qb.getMany(), inbox.total]
+      : await qb.getManyAndCount();
     return {
       total,
       ...(inbox && { oldest_at: inbox.oldest }),
@@ -1136,35 +1323,69 @@ export class AutomationService {
     }
     await this.requireAnime(animeId);
 
-    if (submission.status !== 'ambiguous' && submission.status !== 'ineligible') {
-      throw new BadRequestException('This submission has already been processed');
+    if (
+      submission.status !== 'ambiguous' &&
+      submission.status !== 'ineligible'
+    ) {
+      throw new BadRequestException(
+        'This submission has already been processed',
+      );
     }
     if (body.activate === true) {
-      if (submission.animeId !== animeId || submission.status !== 'ineligible' ||
-          submission.matchNote !== 'automation_disabled') {
-        throw new BadRequestException('Refresh the subtitle inbox before activation');
+      if (
+        submission.animeId !== animeId ||
+        submission.status !== 'ineligible' ||
+        submission.matchNote !== 'automation_disabled'
+      ) {
+        throw new BadRequestException(
+          'Refresh the subtitle inbox before activation',
+        );
       }
-      const config = await this.configRepo.findOne({ where: { animeId }, lock: { mode: 'pessimistic_write' } });
-      if (!config || config.status !== 'disabled') throw new BadRequestException('Automation status changed');
+      const config = await this.configRepo.findOne({
+        where: { animeId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!config || config.status !== 'disabled')
+        throw new BadRequestException('Automation status changed');
       config.status = 'active';
       await this.configRepo.save(config);
       await this.ensureProfile(animeId);
     }
     if (body.remember_alias === true) {
       const alias = submission.filenameTitle?.trim();
-      const source = Number(submission.extractedMeta?.source_episode ?? submission.episodeNumber);
-      if (!alias || source !== episodeNumber || submission.extractedMeta?.test_mode === true) {
-        throw new BadRequestException('Only same-number production titles can be remembered');
+      const source = Number(
+        submission.extractedMeta?.source_episode ?? submission.episodeNumber,
+      );
+      if (
+        !alias ||
+        source !== episodeNumber ||
+        submission.extractedMeta?.test_mode === true
+      ) {
+        throw new BadRequestException(
+          'Only same-number production titles can be remembered',
+        );
       }
       const match = await this.resolveAnimeByTitle(alias, source);
-      if ((match.anime && match.anime.id !== animeId) || match.note.startsWith('ambiguous')) {
-        throw new BadRequestException('Conflicting title. Resolve without saving the alias.');
+      if (
+        (match.anime && match.anime.id !== animeId) ||
+        match.note.startsWith('ambiguous')
+      ) {
+        throw new BadRequestException(
+          'Conflicting title. Resolve without saving the alias.',
+        );
       }
       const profile = await this.ensureProfile(animeId);
       if (Number(profile.extra?.episode_search_offset)) {
-        throw new BadRequestException('Set split-season aliases in the source profile');
+        throw new BadRequestException(
+          'Set split-season aliases in the source profile',
+        );
       }
-      if (!profile.altTitles.some(t => this.normalizeMatchTitle(t) === this.normalizeMatchTitle(alias))) {
+      if (
+        !profile.altTitles.some(
+          (t) =>
+            this.normalizeMatchTitle(t) === this.normalizeMatchTitle(alias),
+        )
+      ) {
         profile.altTitles = [...profile.altTitles, alias];
         await this.profileRepo.save(profile);
       }
@@ -1177,22 +1398,30 @@ export class AutomationService {
     await this.subRepo.save(submission);
 
     const result = await this.processMatchedSubmission(submission);
-    if (result.job && submission.filenameTitle) await this.attachPendingPair(submission, result.job.id);
+    if (result.job && submission.filenameTitle)
+      await this.attachPendingPair(submission, result.job.id);
     return result;
   }
 
   // Replay only the current delivery; never sweep an entire historical inbox.
   private async attachPendingPair(sub: SubtitleSubmission, jobId: string) {
     const other = sub.originalFileName.replace(/\.(ass|zip)$/i, (_, ext) =>
-      ext.toLowerCase() === 'ass' ? '.zip' : '.ass');
+      ext.toLowerCase() === 'ass' ? '.zip' : '.ass',
+    );
     if (other === sub.originalFileName) return;
-    const pending = await this.subRepo.createQueryBuilder('s')
+    const pending = await this.subRepo
+      .createQueryBuilder('s')
       .where("s.status = 'ambiguous' AND s.anime_id IS NULL")
       .andWhere('s.telegram_chat_id = :chat', { chat: sub.telegramChatId })
       .andWhere('LOWER(s.original_file_name) = LOWER(:other)', { other })
-      .setLock('pessimistic_write').getMany();
+      .setLock('pessimistic_write')
+      .getMany();
     for (const pair of pending) {
-      if ((pair.extractedMeta?.test_mode === true) !== (sub.extractedMeta?.test_mode === true)) continue;
+      if (
+        (pair.extractedMeta?.test_mode === true) !==
+        (sub.extractedMeta?.test_mode === true)
+      )
+        continue;
       pair.animeId = sub.animeId;
       pair.episodeNumber = sub.episodeNumber;
       pair.status = 'matched';
@@ -1204,21 +1433,29 @@ export class AutomationService {
 
   async rematchPendingTest(id: string) {
     const sub = await this.subRepo.findOneByOrFail({ id });
-    if (sub.status !== 'ambiguous' || sub.extractedMeta?.test_mode !== true || !sub.filenameTitle) {
+    if (
+      sub.status !== 'ambiguous' ||
+      sub.extractedMeta?.test_mode !== true ||
+      !sub.filenameTitle
+    ) {
       throw new BadRequestException('Expected an unresolved test submission');
     }
-    const source = Number(sub.extractedMeta.source_episode ?? sub.episodeNumber);
+    const source = Number(
+      sub.extractedMeta.source_episode ?? sub.episodeNumber,
+    );
     const match = await this.resolveAnimeByTitle(sub.filenameTitle, source);
     if (!match.anime) throw new BadRequestException(match.note);
     return this.resolveSubtitleSubmission(id, {
-      anime_id: match.anime.id, episode_number: match.localEpisode ?? source,
+      anime_id: match.anime.id,
+      episode_number: match.localEpisode ?? source,
     });
   }
 
   async rejectSubtitleSubmission(id: string) {
     const submission = await this.subRepo.findOne({ where: { id } });
     if (!submission) throw new NotFoundException('Submission not found');
-    if (submission.status === 'archived') throw new BadRequestException('Restore archived submission first');
+    if (submission.status === 'archived')
+      throw new BadRequestException('Restore archived submission first');
     submission.status = 'rejected';
     submission.matchNote = submission.matchNote
       ? `${submission.matchNote};rejected_by_admin`
@@ -1233,12 +1470,19 @@ export class AutomationService {
     if (!/\.(ass|zip)$/i.test(sub.originalFileName)) return null;
     const unique = sub.extractedMeta?.file_unique_id;
     const other = sub.originalFileName.replace(/\.(ass|zip)$/i, (_, ext) =>
-      ext.toLowerCase() === 'ass' ? '.zip' : '.ass');
-    return this.jobRepo.createQueryBuilder('j')
+      ext.toLowerCase() === 'ass' ? '.zip' : '.ass',
+    );
+    return this.jobRepo
+      .createQueryBuilder('j')
       .innerJoin(SubtitleSubmission, 's', 's.id = j.subtitle_submission_id')
-      .where('j.anime_id = :anime AND j.episode_number = :ep', { anime: sub.animeId, ep: sub.episodeNumber })
+      .where('j.anime_id = :anime AND j.episode_number = :ep', {
+        anime: sub.animeId,
+        ep: sub.episodeNumber,
+      })
       .andWhere('s.telegram_chat_id = :chat', { chat: sub.telegramChatId })
-      .andWhere("(j.idempotency_key LIKE 'test:%') = :test", { test: sub.extractedMeta?.test_mode === true })
+      .andWhere("(j.idempotency_key LIKE 'test:%') = :test", {
+        test: sub.extractedMeta?.test_mode === true,
+      })
       .andWhere("j.state NOT IN ('CANCELLED', 'FAILED')")
       .andWhere(
         `(s.id = :id OR LOWER(s.original_file_name) = LOWER(:other)
@@ -1255,7 +1499,8 @@ export class AutomationService {
           sameName: sub.originalFileName,
         },
       )
-      .orderBy('j.createdAt', 'DESC').getOne();
+      .orderBy('j.createdAt', 'DESC')
+      .getOne();
   }
 
   private async processMatchedSubmission(submission: SubtitleSubmission) {
@@ -1277,8 +1522,13 @@ export class AutomationService {
       submission.status = 'matched';
       submission.matchNote = 'paired:' + sibling.id;
       await this.subRepo.save(submission);
-      return { ok: true as const, duplicate: true as const, reattached: true as const,
-        submission: this.toSubmissionDto(submission), job: this.toJobDto(sibling) };
+      return {
+        ok: true as const,
+        duplicate: true as const,
+        reattached: true as const,
+        submission: this.toSubmissionDto(submission),
+        job: this.toJobDto(sibling),
+      };
     }
     const eligibility = await this.checkEligibility(animeId, episodeNumber);
     if (!eligibility.ok) {
@@ -1302,17 +1552,32 @@ export class AutomationService {
       const idempotencyKey = 'test:' + submission.id;
       let job = await this.jobRepo.findOne({ where: { idempotencyKey } });
       if (!job) {
-        job = await this.jobRepo.save(this.jobRepo.create({
-          idempotencyKey, animeId, episodeNumber, triggerSource: 'subtitle',
-          state: eligibility.mode === 'manual' ? 'NEEDS_REVIEW' : 'ELIGIBLE',
-          subtitleSubmissionId: submission.id, progress: {},
-        }));
-        await this.eventRepo.save(this.eventRepo.create({
-          jobId: job.id, fromState: null, toState: job.state, message: 'Test subtitle received',
-        }));
+        job = await this.jobRepo.save(
+          this.jobRepo.create({
+            idempotencyKey,
+            animeId,
+            episodeNumber,
+            triggerSource: 'subtitle',
+            state: eligibility.mode === 'manual' ? 'NEEDS_REVIEW' : 'ELIGIBLE',
+            subtitleSubmissionId: submission.id,
+            progress: {},
+          }),
+        );
+        await this.eventRepo.save(
+          this.eventRepo.create({
+            jobId: job.id,
+            fromState: null,
+            toState: job.state,
+            message: 'Test subtitle received',
+          }),
+        );
       }
-      return { ok: true as const, duplicate: false as const,
-        submission: this.toSubmissionDto(submission), job: this.toJobDto(job, anime) };
+      return {
+        ok: true as const,
+        duplicate: false as const,
+        submission: this.toSubmissionDto(submission),
+        job: this.toJobDto(job, anime),
+      };
     }
     if (eligibility.mode === 'manual') {
       const created = await this.createJobFromSubtitle(
@@ -1442,33 +1707,78 @@ export class AutomationService {
     });
   }
 
-  async bulkRetryJobs(opts: { test_mode?: boolean; jobs?: { id: string; updated_at: string }[] }) {
+  async bulkRetryJobs(opts: {
+    test_mode?: boolean;
+    jobs?: { id: string; updated_at: string }[];
+  }) {
     const jobs = opts?.jobs;
-    if (typeof opts?.test_mode !== 'boolean' || !Array.isArray(jobs) || !jobs.length || jobs.length > 20 ||
-        jobs.some(j => typeof j?.id !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(j.id) ||
-          typeof j.updated_at !== 'string' || !Number.isFinite(Date.parse(j.updated_at))) ||
-        new Set(jobs.map(j => j.id.toLowerCase())).size !== jobs.length) {
-      throw new BadRequestException('محیط و یک تا بیست جاب مشخص را انتخاب کنید.');
+    if (
+      typeof opts?.test_mode !== 'boolean' ||
+      !Array.isArray(jobs) ||
+      !jobs.length ||
+      jobs.length > 20 ||
+      jobs.some(
+        (j) =>
+          typeof j?.id !== 'string' ||
+          !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(j.id) ||
+          typeof j.updated_at !== 'string' ||
+          !Number.isFinite(Date.parse(j.updated_at)),
+      ) ||
+      new Set(jobs.map((j) => j.id.toLowerCase())).size !== jobs.length
+    ) {
+      throw new BadRequestException(
+        'محیط و یک تا بیست جاب مشخص را انتخاب کنید.',
+      );
     }
-    const results: Array<{id:string;ok:boolean;error?:string}> = [];
+    const results: Array<{ id: string; ok: boolean; error?: string }> = [];
     for (const { id, updated_at } of jobs) {
       try {
-        const outcome = await this.jobRepo.manager.transaction(async manager => {
-          const row = await manager.findOne(AutomationJob, {where:{id},lock:{mode:'pessimistic_write'}});
-          if (!row || isTest(row) !== opts.test_mode || row.state !== 'NEEDS_REVIEW' ||
-              row.updatedAt.toISOString() !== updated_at || row.progress?.publication) {
-            throw new BadRequestException('وضعیت یا محیط تغییر کرده است. دوباره بررسی کنید.');
-          }
-          return this.scoped(manager).retryJob(id);
-        });
-        results.push(outcome.state === 'NEEDS_REVIEW'
-          ? {id,ok:false,error:'هنوز به بررسی نیاز دارد. جزئیات جاب را ببینید.'}
-          : {id,ok:true});
+        const outcome = await this.jobRepo.manager.transaction(
+          async (manager) => {
+            const row = await manager.findOne(AutomationJob, {
+              where: { id },
+              lock: { mode: 'pessimistic_write' },
+            });
+            if (
+              !row ||
+              isTest(row) !== opts.test_mode ||
+              row.state !== 'NEEDS_REVIEW' ||
+              row.updatedAt.toISOString() !== updated_at ||
+              row.progress?.publication
+            ) {
+              throw new BadRequestException(
+                'وضعیت یا محیط تغییر کرده است. دوباره بررسی کنید.',
+              );
+            }
+            return this.scoped(manager).retryJob(id);
+          },
+        );
+        results.push(
+          outcome.state === 'NEEDS_REVIEW'
+            ? {
+                id,
+                ok: false,
+                error: 'هنوز به بررسی نیاز دارد. جزئیات جاب را ببینید.',
+              }
+            : { id, ok: true },
+        );
       } catch (error) {
-        results.push({id,ok:false,error:error instanceof BadRequestException ? error.message : 'تلاش ناموفق بود. جزئیات جاب را بررسی کنید.'});
+        results.push({
+          id,
+          ok: false,
+          error:
+            error instanceof BadRequestException
+              ? error.message
+              : 'تلاش ناموفق بود. جزئیات جاب را بررسی کنید.',
+        });
       }
     }
-    return {ok:true,attempted:results.length,succeeded:results.filter(r=>r.ok).length,results};
+    return {
+      ok: true,
+      attempted: results.length,
+      succeeded: results.filter((r) => r.ok).length,
+      results,
+    };
   }
 
   /** Escalate jobs stuck mid-pipeline with no updates. */
@@ -1564,7 +1874,8 @@ export class AutomationService {
       }));
 
     if (job) {
-      if(job.progress?.publication)throw new BadRequestException('Keep publication history');
+      if (job.progress?.publication)
+        throw new BadRequestException('Keep publication history');
       // Includes PUBLISHED/CANCELLED — force a fresh ELIGIBLE run on the same row
       // (createJobFromSubtitle would no-op on the existing idempotency key).
       job = await this.resetJobToEligible(
@@ -1738,7 +2049,7 @@ export class AutomationService {
     });
     const inheritedMessages: Record<string, number> = {};
     for (const j of open) {
-      if(j.progress?.publication) return {job:j,reattached:true};
+      if (j.progress?.publication) return { job: j, reattached: true };
       const live = (j.progress?.tg_live ?? {}) as Record<string, unknown>;
       const msgs = live.messages;
       if (msgs && typeof msgs === 'object') {
@@ -1834,10 +2145,20 @@ export class AutomationService {
     const idempotencyKey = testMode ? Like('test:%') : Not(Like('test:%'));
     const candidates = await this.jobRepo.find({
       where: [
-        { state: In(WORKER_CLAIMABLE_STATES.filter(s => s !== 'WAITING_FOR_RELEASE')), idempotencyKey },
         {
-          state: 'WAITING_FOR_RELEASE', idempotencyKey,
-          progress: Raw(alias => `COALESCE((${alias} ->> 'nyaa_next_at')::bigint, 0) <= :due`, { due: Date.now() }),
+          state: In(
+            WORKER_CLAIMABLE_STATES.filter((s) => s !== 'WAITING_FOR_RELEASE'),
+          ),
+          idempotencyKey,
+        },
+        {
+          state: 'WAITING_FOR_RELEASE',
+          idempotencyKey,
+          progress: Raw(
+            (alias) =>
+              `COALESCE((${alias} ->> 'nyaa_next_at')::bigint, 0) <= :due`,
+            { due: Date.now() },
+          ),
         },
       ],
       order: { updatedAt: 'ASC' },
@@ -1927,7 +2248,10 @@ export class AutomationService {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
 
-    if (job.progress?.publication || body.progress && 'publication' in Object(body.progress))
+    if (
+      job.progress?.publication ||
+      (body.progress && 'publication' in Object(body.progress))
+    )
       throw new BadRequestException('Publication is server managed');
     if (body.state === 'TEST_COMPLETED' || job.state === 'TEST_COMPLETED') {
       throw new BadRequestException('Test completion is server managed');
@@ -1935,11 +2259,16 @@ export class AutomationService {
     if (isTest(job) && body.state === 'LINKED' && !body.download_link?.trim()) {
       throw new BadRequestException('Test preview requires an archive link');
     }
-    if (isTest(job) !== (body.test_mode === true)) throw new BadRequestException('Worker mode mismatch');
+    if (isTest(job) !== (body.test_mode === true))
+      throw new BadRequestException('Worker mode mismatch');
     const patch: Partial<AutomationJob> = {};
     if (body.progress) {
-      if (typeof body.progress !== 'object' || Array.isArray(body.progress) ||
-          'test_poster' in body.progress || 'test_preview' in body.progress) {
+      if (
+        typeof body.progress !== 'object' ||
+        Array.isArray(body.progress) ||
+        'test_poster' in body.progress ||
+        'test_preview' in body.progress
+      ) {
         throw new BadRequestException('Test preview is server managed');
       }
       const prevLive = job.progress?.tg_live;
@@ -2003,36 +2332,79 @@ export class AutomationService {
     const id = job.id;
     try {
       if (isTest(job)) {
-        const rendered = await this.channelDrafts.createFromEpisode(job.animeId, Number(job.episodeNumber), { testLink: link });
-        if (!rendered.preview) throw new Error(rendered.reason || 'missing_preview');
+        const rendered = await this.channelDrafts.createFromEpisode(
+          job.animeId,
+          Number(job.episodeNumber),
+          { testLink: link },
+        );
+        if (!rendered.preview)
+          throw new Error(rendered.reason || 'missing_preview');
         const latest = await this.jobRepo.findOne({ where: { id } });
         if (!latest || !isTest(latest)) throw new Error('missing_test_job');
         return this.transitionJob(id, 'TEST_COMPLETED', {
           message: 'Test preview ready (admin dashboard only)',
-          patch: { draftId: null, errorCode: null, errorMessage: null,
-            progress: { ...latest.progress, test_preview: rendered.preview,
-              test_poster: rendered.poster ?? null, test_completed_at: new Date().toISOString() } },
+          patch: {
+            draftId: null,
+            errorCode: null,
+            errorMessage: null,
+            progress: {
+              ...latest.progress,
+              test_preview: rendered.preview,
+              test_poster: rendered.poster ?? null,
+              test_completed_at: new Date().toISOString(),
+            },
+          },
         });
       }
       // Render against the existing archive link without exposing an episode or a legacy publishable draft.
-      const rendered = await this.channelDrafts.createFromEpisode(job.animeId, Number(job.episodeNumber), {testLink:link});
-      if(!rendered.preview || !rendered.poster?.media_id)throw new Error(rendered.reason==='test_preview'?'missing_channel_poster':rendered.reason||'missing_preview');
-      const latest=await this.jobRepo.findOne({where:{id}});
-      if(!latest?.archiveFileKey || !link.endsWith('get_'+latest.archiveFileKey))throw new Error('archive_key_mismatch');
-      return await this.transitionJob(id,'DRAFT_QUEUED',{
-        message:'در صف پیش‌نمایش خصوصی',
-        patch:{draftId:null,downloadLink:link,errorCode:null,errorMessage:null,
-          progress:{...latest.progress,publication:{id:randomUUID(),phase:'preview',caption:rendered.preview,poster:rendered.poster}}},
+      const rendered = await this.channelDrafts.createFromEpisode(
+        job.animeId,
+        Number(job.episodeNumber),
+        { testLink: link },
+      );
+      if (!rendered.preview || !rendered.poster?.media_id)
+        throw new Error(
+          rendered.reason === 'test_preview'
+            ? 'missing_channel_poster'
+            : rendered.reason || 'missing_preview',
+        );
+      const latest = await this.jobRepo.findOne({ where: { id } });
+      if (
+        !latest?.archiveFileKey ||
+        !link.endsWith('get_' + latest.archiveFileKey)
+      )
+        throw new Error('archive_key_mismatch');
+      return await this.transitionJob(id, 'DRAFT_QUEUED', {
+        message: 'در صف پیش‌نمایش خصوصی',
+        patch: {
+          draftId: null,
+          downloadLink: link,
+          errorCode: null,
+          errorMessage: null,
+          progress: {
+            ...latest.progress,
+            publication: {
+              id: randomUUID(),
+              phase: 'preview',
+              caption: rendered.preview,
+              poster: rendered.poster,
+            },
+          },
+        },
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.warn(`draft queue failed job=${id}: ${msg}`);
       return this.transitionJob(id, 'NEEDS_REVIEW', {
         message: `linked but draft failed: ${msg}`,
-        patch: { draftId: null, errorCode: 'draft_failed', errorMessage: msg, downloadLink: link },
+        patch: {
+          draftId: null,
+          errorCode: 'draft_failed',
+          errorMessage: msg,
+          downloadLink: link,
+        },
       });
     }
-
   }
 
   // ── helpers ─────────────────────────────────────────────────────
@@ -2180,18 +2552,32 @@ export class AutomationService {
     });
 
     // A configured base-title alias plus absolute numbering can disambiguate split cours.
-    const mapped = byAlt.map(p => ({ p, offset: Number(p.extra?.episode_search_offset) }))
-      .filter(({ p, offset }) => Number.isInteger(offset) && offset > 0 && sourceEpisode > offset &&
-        !exact.some(a => a.id === p.animeId));
+    const mapped = byAlt
+      .map((p) => ({ p, offset: Number(p.extra?.episode_search_offset) }))
+      .filter(
+        ({ p, offset }) =>
+          Number.isInteger(offset) &&
+          offset > 0 &&
+          sourceEpisode > offset &&
+          !exact.some((a) => a.id === p.animeId),
+      );
     if (mapped.length) {
-      const highest = Math.max(...mapped.map(m => m.offset));
-      const matches = mapped.filter(m => m.offset === highest);
-      if (matches.length !== 1) return { anime: null, note: 'ambiguous_offset' };
-      return { anime: matches[0].p.anime, localEpisode: sourceEpisode - highest, note: 'absolute_episode' };
+      const highest = Math.max(...mapped.map((m) => m.offset));
+      const matches = mapped.filter((m) => m.offset === highest);
+      if (matches.length !== 1)
+        return { anime: null, note: 'ambiguous_offset' };
+      return {
+        anime: matches[0].p.anime,
+        localEpisode: sourceEpisode - highest,
+        note: 'absolute_episode',
+      };
     }
     if (exact.length === 1) return { anime: exact[0], note: 'exact_title' };
     if (exact.length > 1) return { anime: null, note: 'ambiguous_exact' };
-    if (byAlt.length === 1 && Number(byAlt[0].extra?.episode_search_offset) > 0) {
+    if (
+      byAlt.length === 1 &&
+      Number(byAlt[0].extra?.episode_search_offset) > 0
+    ) {
       return { anime: null, note: 'ambiguous_offset' };
     }
     if (byAlt.length === 1) {
@@ -2202,8 +2588,12 @@ export class AutomationService {
     }
 
     // Never auto-select a substring (e.g. a different season with a similar title).
-    const history: { anime_id: string; episode_number: string; name: string }[] =
-      await this.animeRepo.query(`
+    const history: {
+      anime_id: string;
+      episode_number: string;
+      name: string;
+    }[] = await this.animeRepo.query(
+      `
         SELECT DISTINCT e.anime_id, e.episode_number, names.name
         FROM episodes e
         LEFT JOIN files f ON f.is_active AND f.key = substring(e.download_link FROM '[?&]start=get_([^&#]+)')
@@ -2211,24 +2601,36 @@ export class AutomationService {
         CROSS JOIN LATERAL (VALUES (e.title), (f.file_name)) names(name)
         WHERE names.name ILIKE '[Shiori] %'
           AND strpos(lower(regexp_replace(translate(names.name, '‐‑‒–−－', '------'), '[[:space:]]+', ' ', 'g')), $1) > 0
-      `, [t]);
+      `,
+      [t],
+    );
     const ids = new Set<string>();
     const offsets = new Set<number>();
     for (const row of history) {
-      const parsed = row.name.trim().match(/^\[Shiori\]\s+(.+?)\s+-\s+(\d{1,4})\s+\[.*\]\.(?:mkv|mp4)$/i);
+      const parsed = row.name
+        .trim()
+        .match(/^\[Shiori\]\s+(.+?)\s+-\s+(\d{1,4})\s+\[.*\]\.(?:mkv|mp4)$/i);
       if (!parsed || this.normalizeMatchTitle(parsed[1]) !== t) continue;
       ids.add(row.anime_id);
       offsets.add(Number(parsed[2]) - Number(row.episode_number));
     }
     if (!ids.size) return { anime: null, note: 'not_found' };
-    if (ids.size !== 1 || offsets.size !== 1) return { anime: null, note: 'ambiguous_history' };
+    if (ids.size !== 1 || offsets.size !== 1)
+      return { anime: null, note: 'ambiguous_history' };
     const [id] = ids;
     const [offset] = offsets;
-    const profile = profiles.find(p => p.animeId === id);
-    if (offset !== Number(profile?.extra?.episode_search_offset ?? 0) || sourceEpisode <= offset) {
+    const profile = profiles.find((p) => p.animeId === id);
+    if (
+      offset !== Number(profile?.extra?.episode_search_offset ?? 0) ||
+      sourceEpisode <= offset
+    ) {
       return { anime: null, note: 'ambiguous_history_offset' };
     }
-    return { anime: await this.requireAnime(id), localEpisode: sourceEpisode - offset, note: 'episode_history' };
+    return {
+      anime: await this.requireAnime(id),
+      localEpisode: sourceEpisode - offset,
+      note: 'episode_history',
+    };
   }
 
   /**
@@ -2277,11 +2679,14 @@ export class AutomationService {
     const filled = Math.round(Math.min(10, Math.max(0, pct) / 10));
     const bar = '▓'.repeat(filled) + '░'.repeat(10 - filled);
     const trigger = TRIGGER_FA[String(job.triggerSource ?? '')] || 'اتوماسیون';
-    const overdue = state === 'WAITING_FOR_RELEASE' &&
+    const overdue =
+      state === 'WAITING_FOR_RELEASE' &&
       Date.now() - Number(job.progress?.nyaa_wait_started_at) >= 86400000;
     const hint = overdue
       ? '⚠️ بیش از ۲۴ ساعت در انتظار ریلیز. جست‌وجو هر ساعت ادامه دارد.'
-      : STAGE_HINT_FA[state] || this.persianizeWorkerMessage(opts.message) || '';
+      : STAGE_HINT_FA[state] ||
+        this.persianizeWorkerMessage(opts.message) ||
+        '';
 
     const epNum = Number(job.episodeNumber);
     const epLabel = Number.isFinite(epNum)
@@ -2464,9 +2869,19 @@ export class AutomationService {
           : 0;
         job.progress = { ...(job.progress ?? {}), tg_live: live };
         job.updatedAt = new Date();
-        await this.jobRepo.createQueryBuilder().update(AutomationJob)
-          .set({progress:()=> "jsonb_set(progress, '{tg_live}', CAST(:live AS jsonb))"})
-          .where("id = :id AND progress->'tg_live'->>'rev' = :rev",{id,rev:String(currentRev),live:JSON.stringify(live)}).execute();
+        await this.jobRepo
+          .createQueryBuilder()
+          .update(AutomationJob)
+          .set({
+            progress: () =>
+              "jsonb_set(progress, '{tg_live}', CAST(:live AS jsonb))",
+          })
+          .where("id = :id AND progress->'tg_live'->>'rev' = :rev", {
+            id,
+            rev: String(currentRev),
+            live: JSON.stringify(live),
+          })
+          .execute();
       }
       return { ok: true as const, released: true as const };
     }
@@ -2490,9 +2905,19 @@ export class AutomationService {
       live.delivered_rev = Math.min(ackRev, currentRev || ackRev);
     }
     job.progress = { ...(job.progress ?? {}), tg_live: live };
-    await this.jobRepo.createQueryBuilder().update(AutomationJob)
-          .set({progress:()=> "jsonb_set(progress, '{tg_live}', CAST(:live AS jsonb))"})
-          .where("id = :id AND progress->'tg_live'->>'rev' = :rev",{id,rev:String(currentRev),live:JSON.stringify(live)}).execute();
+    await this.jobRepo
+      .createQueryBuilder()
+      .update(AutomationJob)
+      .set({
+        progress: () =>
+          "jsonb_set(progress, '{tg_live}', CAST(:live AS jsonb))",
+      })
+      .where("id = :id AND progress->'tg_live'->>'rev' = :rev", {
+        id,
+        rev: String(currentRev),
+        live: JSON.stringify(live),
+      })
+      .execute();
     return { ok: true as const, delivered_rev: live.delivered_rev };
   }
 
@@ -2517,8 +2942,9 @@ export class AutomationService {
     return {
       id: c.id,
       anime_id: c.animeId,
-      anime_title: anime?.title ?? null,
+      anime_title: anime?.title ?? anime?.titleRomaji ?? null,
       anime_slug: anime?.slug ?? null,
+      anime_poster_url: anime?.coverImage ?? anime?.featuredImage ?? null,
       status: c.status,
       trigger_mode: c.triggerMode,
       new_episode_trigger_enabled: c.newEpisodeTriggerEnabled,
@@ -2570,14 +2996,34 @@ export class AutomationService {
     };
   }
 
+  private normalizeJobProgress(
+    progress: Record<string, unknown> | null | undefined,
+  ) {
+    const base =
+      progress && typeof progress === 'object' ? { ...progress } : {};
+    const pub = base.publication;
+    if (pub && typeof pub === 'object' && !Array.isArray(pub)) {
+      const p = pub as Record<string, unknown>;
+      const existingLabel = String(p.target_label ?? '').trim();
+      const ch = String(p.channel ?? '').trim();
+      base.publication = {
+        ...p,
+        target_label:
+          existingLabel || (ch ? `کانال اصلی (${ch})` : 'کانال اصلی'),
+      };
+    }
+    return base;
+  }
+
   private toJobDto(j: AutomationJob, anime?: Anime | null) {
     return {
       id: j.id,
       idempotency_key: j.idempotencyKey,
       test_mode: isTest(j),
       anime_id: j.animeId,
-      anime_title: anime?.title ?? null,
+      anime_title: anime?.title ?? anime?.titleRomaji ?? null,
       anime_slug: anime?.slug ?? null,
+      anime_poster_url: anime?.coverImage ?? anime?.featuredImage ?? null,
       episode_number: Number(j.episodeNumber),
       season_number: j.seasonNumber,
       state: j.state,
@@ -2593,7 +3039,7 @@ export class AutomationService {
       download_link: j.downloadLink,
       draft_id: j.draftId ?? null,
       release_candidates: j.releaseCandidates ?? [],
-      progress: j.progress ?? {},
+      progress: this.normalizeJobProgress(j.progress),
       error_message: j.errorMessage,
       error_code: j.errorCode,
       attempt_count: j.attemptCount,
