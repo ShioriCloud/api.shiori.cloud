@@ -23,6 +23,7 @@ import {
   ListAnimeDownloadStatsQueryDto,
   ListFilesStatsQueryDto,
   ListBotFilesQueryDto,
+  BulkBotFileStatusDto,
   PatchBotFileMetadataDto,
   ReorderFilePackItemsDto,
   UpdatePackItemSortDto,
@@ -82,6 +83,12 @@ export class FilesAdminController {
   @ApiOperation({ summary: 'Paginated bot file library with references' })
   listBotFiles(@Query() query: ListBotFilesQueryDto) {
     return this.filesAdminService.listBotFiles(query);
+  }
+
+  @Patch('files/bulk-status')
+  @ApiOperation({ summary: 'Activate or deactivate several bot files at once' })
+  bulkBotFileStatus(@Body() body: BulkBotFileStatusDto) {
+    return this.filesAdminService.bulkSetBotFileStatus(body.keys, body.active);
   }
 
   @Get('files/:key/references')

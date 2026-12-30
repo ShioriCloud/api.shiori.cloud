@@ -1,6 +1,7 @@
 import { Transform } from 'class-transformer';
 import {
   IsArray,
+  ArrayMaxSize,
   IsBoolean,
   IsIn,
   IsInt,
@@ -297,6 +298,16 @@ export class ResyncBotFileFromChannelDto {
   @IsInt()
   @Min(1)
   messageId!: number;
+}
+
+export class BulkBotFileStatusDto {
+  @IsArray()
+  @IsString({ each: true })
+  @ArrayMaxSize(500)
+  keys!: string[];
+
+  @IsBoolean()
+  active!: boolean;
 }
 
 export class PatchBotFileMetadataDto {

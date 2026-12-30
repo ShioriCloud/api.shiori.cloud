@@ -150,6 +150,8 @@ export type FilesDownloadOverview = {
   totalDownloads: number;
   activeFiles: number;
   inactiveFiles: number;
+  orphanFiles: number;
+  inactiveReferencedFiles: number;
   downloadsLast24h: number;
   downloadsLast7d: number;
   downloadsLast30d: number;
@@ -287,6 +289,23 @@ const parseTelegramPackSlugFromLink = (
   } catch {
     return bare.trim() || null;
   }
+};
+
+/** Turns a pasted bot link (?start=get_KEY) or bare get_KEY into the file key. */
+const normalizeBotFileSearch = (query?: string): string | undefined => {
+  const raw = String(query ?? '').trim();
+  if (!raw) return query;
+  const direct = parseTelegramFileKeyFromLink(raw);
+  if (direct) return direct;
+  const embedded = raw.match(/[?&]start=get_([^\s&#]+)/i)?.[1];
+  if (embedded) {
+    try {
+      return decodeURIComponent(embedded).trim() || raw;
+    } catch {
+      return embedded.trim() || raw;
+    }
+  }
+  return raw;
 };
 
 const splitFileSearchTokens = (query?: string): string[] =>
@@ -977,6 +996,17 @@ export class FilesAdminService {
       const usedKeys = await this.getReferencedFileKeysSet();
       this.applyOrphanOnlyFilter(qb, usedKeys);
     }
+    if (query.inactiveReferenced) {
+      const usedKeys = await this.getReferencedFileKeysSet();
+      qb.andWhere('f.isActive = false');
+      if (usedKeys.size === 0) {
+        qb.andWhere('1 = 0');
+      } else {
+        qb.andWhere('f.key IN (:...inactiveReferencedKeys)', {
+          inactiveReferencedKeys: [...usedKeys],
+        });
+      }
+    }
     if (query.staleOnly) {
       this.applyStaleFileFilter(qb);
     }
@@ -993,15 +1023,96 @@ export class FilesAdminService {
       .take(limit)
       .getMany();
 
-    const refCounts = await this.countReferencesByKeysBatch(
-      files.map((f) => f.key),
-    );
+    const pageKeys = files.map((f) => f.key);
+    const [refCounts, catalogRefs] = await Promise.all([
+      this.countReferencesByKeysBatch(pageKeys),
+      this.getCatalogRefsForKeys(pageKeys),
+    ]);
+    await this.appendFilePackCatalogRefs(pageKeys, catalogRefs);
 
     return {
-      items: files.map((f) =>
-        this.mapFileListItem(f, refCounts.get(f.key) ?? 0),
-      ),
+      items: files.map((f) => ({
+        ...this.mapFileListItem(f, refCounts.get(f.key) ?? 0),
+        catalog_refs: catalogRefs.get(f.key) ?? [],
+      })),
       total,
+    };
+  }
+
+  /** Adds bot file-pack memberships (not tied to an anime) to catalog refs, batched. */
+  private async appendFilePackCatalogRefs(
+    keys: string[],
+    refs: Map<string, FileDownloadCatalogRef[]>,
+  ): Promise<void> {
+    const uniqueKeys = [
+      ...new Set(keys.map((k) => String(k ?? '').trim()).filter(Boolean)),
+    ];
+    if (uniqueKeys.length === 0) return;
+    const items = await this.packItemsRepo
+      .createQueryBuilder('i')
+      .innerJoinAndSelect('i.pack', 'p')
+      .where('i.fileKey IN (:...keys)', { keys: uniqueKeys })
+      .orderBy('p.title', 'ASC')
+      .getMany();
+    for (const item of items) {
+      const key = String(item.fileKey ?? '').trim();
+      const list = refs.get(key);
+      if (!list || !item.pack) continue;
+      const title = item.pack.title?.trim() || item.pack.slug || 'پک فایل';
+      const label = 'پک فایل: ' + title;
+      if (list.some((r) => r.label === label)) continue;
+      list.push({
+        anime_id: '',
+        anime_title: title,
+        anime_slug: null,
+        label,
+      });
+    }
+  }
+
+  async bulkSetBotFileStatus(
+    keys: string[],
+    active: boolean,
+  ): Promise<{
+    updated: string[];
+    unchanged: string[];
+    missing: string[];
+    is_active: boolean;
+  }> {
+    const clean = [
+      ...new Set(
+        (keys ?? []).map((k) => String(k ?? '').trim()).filter(Boolean),
+      ),
+    ];
+    if (clean.length === 0) {
+      throw new BadRequestException('keys is required');
+    }
+    if (clean.length > 500) {
+      throw new BadRequestException('too many keys (max 500)');
+    }
+    const files = await this.filesRepo.find({ where: { key: In(clean) } });
+    const found = new Map(files.map((f) => [f.key, f]));
+    const updated: string[] = [];
+    const unchanged: string[] = [];
+    for (const key of clean) {
+      const file = found.get(key);
+      if (!file) continue;
+      if ((file.isActive !== false) === active) unchanged.push(key);
+      else updated.push(key);
+    }
+    if (updated.length > 0) {
+      await this.filesRepo
+        .createQueryBuilder()
+        .update(BotFile)
+        .set({ isActive: active })
+        .where('key IN (:...keys)', { keys: updated })
+        .execute();
+    }
+    return {
+      updated,
+      unchanged,
+      missing: clean.filter((k) => !found.has(k)),
+      is_active: active,
     };
   }
 
@@ -1132,7 +1243,6 @@ export class FilesAdminService {
     if (!file) throw new NotFoundException('file not found');
 
     file.isActive = false;
-    file.lastAccessed = new Date();
     const saved = await this.filesRepo.save(file);
 
     const refCounts = await this.countReferencesByKeysBatch([fileKey]);
@@ -1239,7 +1349,7 @@ export class FilesAdminService {
     query?: string,
     fileNameOnly = false,
   ) {
-    const tokens = splitFileSearchTokens(query);
+    const tokens = splitFileSearchTokens(normalizeBotFileSearch(query));
     tokens.forEach((token, index) => {
       const likeKey = `fileLike${index}`;
       const like = `%${token.replace(/([%_\\])/g, '\\$1')}%`;
@@ -2065,10 +2175,27 @@ export class FilesAdminService {
           : null;
 
     const leaderboards = await this.buildDownloadLeaderboards();
+    const referencedKeys = await this.getReferencedFileKeysSet();
+    let orphanFiles = totalFiles;
+    let inactiveReferencedFiles = 0;
+    if (referencedKeys.size > 0) {
+      const refList = [...referencedKeys];
+      orphanFiles = await this.filesRepo
+        .createQueryBuilder('f')
+        .where('f.key NOT IN (:...refList)', { refList })
+        .getCount();
+      inactiveReferencedFiles = await this.filesRepo
+        .createQueryBuilder('f')
+        .where('f.isActive = false')
+        .andWhere('f.key IN (:...refList)', { refList })
+        .getCount();
+    }
 
     return {
       totalFiles,
       totalDownloads,
+      orphanFiles,
+      inactiveReferencedFiles,
       activeFiles,
       inactiveFiles: totalFiles - activeFiles,
       downloadsLast24h: eventStats.downloadsLast24h,

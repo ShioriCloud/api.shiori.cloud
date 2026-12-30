@@ -252,7 +252,7 @@ export class BotService {
     const result = await this.filesRepo
       .createQueryBuilder()
       .update(BotFile)
-      .set({ isActive: false, lastAccessed: () => 'now()' })
+      .set({ isActive: false })
       .where('message_id = CAST(:mid AS bigint)', { mid })
       .andWhere('is_active = true')
       .execute();
