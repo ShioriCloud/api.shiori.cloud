@@ -28,6 +28,8 @@ function fixture() {
     bot as any,
     blank,
     blank,
+    blank,
+    blank,
   );
   return { api, rows, db, insert, bot };
 }

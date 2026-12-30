@@ -10,7 +10,9 @@ import { DataSource, Repository } from 'typeorm';
 import {
   Anime,
   AnimeEpisode,
+  BotSetting,
   NotificationCampaign,
+  TelegramDmOutbox,
   TelegramUser,
   UserAnimeAiringReminder,
   UserAnimeListEntry,
@@ -23,6 +25,14 @@ import {
   NotifyEpisodeReleaseDto,
   SendBroadcastDto,
 } from './notifications-admin.dto';
+import { Logger } from '@nestjs/common';
+import {
+  audienceLabel,
+  audienceSettingKey,
+  classifyDeliveryError,
+  deliveryStatus,
+  escapeCsvCell,
+} from './delivery.util';
 
 export type NotificationCampaignRow = {
   id: string;
@@ -104,23 +114,55 @@ export class NotificationsAdminService {
     private readonly telegramBot: TelegramBotService,
     private readonly telegramDmOutbox: TelegramDmOutboxService,
     private readonly config: ConfigService,
+    @InjectRepository(BotSetting)
+    private readonly settingsRepo: Repository<BotSetting>,
+    @InjectRepository(TelegramDmOutbox)
+    private readonly outboxRepo: Repository<TelegramDmOutbox>,
   ) {}
+
+  private readonly logger = new Logger(NotificationsAdminService.name);
 
   async listCampaigns(query: ListNotificationCampaignsQueryDto) {
     const { from, to, before, beforeId, kind, limit = 50 } = query;
     if (from && to && from > to) {
-      throw new BadRequestException('تاریخ شروع باید پیش از پایان یا برابر آن باشد.');
+      throw new BadRequestException(
+        'تاریخ شروع باید پیش از پایان یا برابر آن باشد.',
+      );
     }
     if (beforeId && !before) throw new BadRequestException('Missing before');
+    const usePage = query.page != null;
+    const page = usePage ? Math.max(1, Number(query.page)) : 1;
+    const failedOnly = query.delivery === 'failed';
 
     // One snapshot for the full summary and page, even past the final row.
     // Keep PostgreSQL microseconds in the cursor and break timestamp ties by UUID.
-    const [result] = await this.dataSource.query<{
-      total: number;
-      recipient_count: number;
-      telegram_sent_count: number;
-      items: NotificationCampaignRow[];
-    }[]>(`
+    const failedClause = failedOnly
+      ? `AND EXISTS (SELECT 1 FROM telegram_dm_outbox o WHERE o.campaign_id = c.id AND o.status = 'failed')`
+      : '';
+    const pageClause = usePage
+      ? `ORDER BY created_at DESC, id DESC LIMIT $7 OFFSET $8`
+      : `WHERE $5::timestamptz IS NULL OR (created_at, id) < ($5, $6::uuid)
+        ORDER BY created_at DESC, id DESC LIMIT $7`;
+    const params: unknown[] = [
+      kind ?? null,
+      from ?? null,
+      to ?? null,
+      query.search?.trim() || null,
+      before ?? null,
+      beforeId ?? null,
+      usePage ? limit : limit + 1,
+    ];
+    if (usePage) params.push((page - 1) * limit);
+
+    const [result] = await this.dataSource.query<
+      {
+        total: number;
+        recipient_count: number;
+        telegram_sent_count: number;
+        items: NotificationCampaignRow[];
+      }[]
+    >(
+      `
       WITH matches AS NOT MATERIALIZED (
         SELECT c.id, coalesce(c.kind, 'new_episode') AS kind, c.anime_id,
           a.title AS anime_title, c.episode_number, c.title, c.message,
@@ -134,26 +176,42 @@ export class NotificationsAdminService {
               trim_scale(c.episode_number))), 'يك۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', 'یک01234567890123456789'),
             translate(lower($4), 'يك۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', 'یک01234567890123456789')
           ) > 0)
+          ${failedClause}
       ), page AS (
         SELECT * FROM matches
-        WHERE $5::timestamptz IS NULL OR (created_at, id) < ($5, $6::uuid)
-        ORDER BY created_at DESC, id DESC LIMIT $7
+        ${pageClause}
       )
       SELECT count(*)::float8 AS total,
         coalesce(sum(recipient_count), 0)::float8 AS recipient_count,
         coalesce(sum(telegram_sent_count), 0)::float8 AS telegram_sent_count,
         (SELECT coalesce(json_agg(page ORDER BY created_at DESC, id DESC), '[]') FROM page) AS items
       FROM matches
-    `, [kind, from, to, query.search?.trim() || null, before, beforeId, limit + 1]);
+    `,
+      params,
+    );
 
-    const hasMore = result.items.length > limit;
-    if (hasMore) result.items.pop();
-    const last = hasMore ? result.items[limit - 1] : null;
+    let hasMore: boolean;
+    if (usePage) {
+      hasMore = page * limit < result.total;
+    } else {
+      hasMore = result.items.length > limit;
+      if (hasMore) result.items.pop();
+    }
+    const last = hasMore && !usePage ? result.items[limit - 1] : null;
+    const items = await this.withDelivery(result.items);
     return {
       ...result,
+      items,
       has_more: hasMore,
       next_before: last?.created_at ?? null,
       next_before_id: last?.id ?? null,
+      ...(usePage
+        ? {
+            page,
+            page_size: limit,
+            total_pages: Math.max(1, Math.ceil(result.total / limit)),
+          }
+        : {}),
     };
   }
 
@@ -470,6 +528,10 @@ export class NotificationsAdminService {
       // queue when nothing was sent directly (full outage / missing token).
       const shouldQueue = looksLikeNetwork || sent === 0;
 
+      if (!shouldQueue) {
+        await this.persistDirectFailures(opts.campaignId, errors, opts);
+      }
+
       if (shouldQueue) {
         queued = await this.telegramDmOutbox.enqueueMany(
           failedChatIds.map((chatId) => ({
@@ -681,6 +743,8 @@ export class NotificationsAdminService {
       return savedCampaign;
     });
 
+    await this.storeAudience(campaign.id, audience);
+
     let telegramSent = 0;
     let telegramQueued = 0;
     let telegramErrors: Array<{ chat_id: number; message: string }> | undefined;
@@ -720,6 +784,359 @@ export class NotificationsAdminService {
       telegram_queued: 0,
       telegram_sent: 0,
       telegram_delivery: 'skipped' as const,
+    };
+  }
+
+  private async storeAudience(campaignId: string, audience: string) {
+    try {
+      await this.settingsRepo.save({
+        key: audienceSettingKey(campaignId),
+        value: audience,
+      });
+    } catch (error) {
+      this.logger.warn(
+        `could not store broadcast audience for ${campaignId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  private async loadAudiences(ids: string[]): Promise<Map<string, string>> {
+    const map = new Map<string, string>();
+    if (!ids.length || !this.settingsRepo) return map;
+    try {
+      const rows = await this.settingsRepo.find({
+        where: ids.map((id) => ({ key: audienceSettingKey(id) })),
+      });
+      for (const row of rows) {
+        map.set(row.key.slice(audienceSettingKey('').length), row.value);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `could not read broadcast audiences: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    return map;
+  }
+
+  /** Direct-send errors that are not queued are kept as failed outbox rows. */
+  private async persistDirectFailures(
+    campaignId: string,
+    errors: Array<{ chat_id: number; message: string }>,
+    opts: { text: string; webAppUrl?: string | null },
+  ) {
+    const rows = errors
+      .filter((row) => Number.isFinite(row.chat_id) && row.chat_id > 0)
+      .map((row) =>
+        this.outboxRepo.create({
+          campaignId,
+          chatId: String(row.chat_id),
+          text: opts.text,
+          webAppUrl: opts.webAppUrl?.trim() || null,
+          status: 'failed',
+          error: String(row.message ?? 'send failed').slice(0, 500),
+          attempts: 1,
+          claimedAt: null,
+          sentAt: null,
+        }),
+      );
+    if (!rows.length) return;
+    try {
+      await this.outboxRepo.save(rows);
+    } catch (error) {
+      this.logger.warn(
+        `could not persist direct telegram failures for ${campaignId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+
+  private async deliveryByCampaign(ids: string[]) {
+    const map = new Map<
+      string,
+      {
+        queued: number;
+        failed: number;
+        outbox_rows: number;
+        read_count: number;
+        href: string | null;
+      }
+    >();
+    for (const id of ids) {
+      map.set(id, {
+        queued: 0,
+        failed: 0,
+        outbox_rows: 0,
+        read_count: 0,
+        href: null,
+      });
+    }
+    if (!ids.length) return map;
+    const outbox = await this.dataSource.query<
+      Array<{
+        campaign_id: string;
+        queued: number;
+        failed: number;
+        total: number;
+      }>
+    >(
+      `SELECT campaign_id, 
+        count(*) FILTER (WHERE status IN ('pending', 'claimed'))::int AS queued,
+        count(*) FILTER (WHERE status = 'failed')::int AS failed,
+        count(*)::int AS total
+       FROM telegram_dm_outbox WHERE campaign_id = ANY($1::uuid[])
+       GROUP BY campaign_id`,
+      [ids],
+    );
+    for (const row of outbox) {
+      const entry = map.get(row.campaign_id);
+      if (!entry) continue;
+      entry.queued = Number(row.queued) || 0;
+      entry.failed = Number(row.failed) || 0;
+      entry.outbox_rows = Number(row.total) || 0;
+    }
+    const reads = await this.dataSource.query<
+      Array<{ campaign_id: string; read_count: number; href: string | null }>
+    >(
+      `SELECT campaign_id,
+        count(*) FILTER (WHERE is_read)::int AS read_count,
+        min(href) AS href
+       FROM user_notifications WHERE campaign_id = ANY($1::uuid[])
+       GROUP BY campaign_id`,
+      [ids],
+    );
+    for (const row of reads) {
+      const entry = map.get(row.campaign_id);
+      if (!entry) continue;
+      entry.read_count = Number(row.read_count) || 0;
+      entry.href = row.href ?? null;
+    }
+    return map;
+  }
+
+  private async withDelivery<T extends NotificationCampaignRow>(rows: T[]) {
+    const ids = rows.map((row) => row.id);
+    let delivery: Awaited<
+      ReturnType<NotificationsAdminService['deliveryByCampaign']>
+    >;
+    let audiences: Map<string, string>;
+    try {
+      [delivery, audiences] = await Promise.all([
+        this.deliveryByCampaign(ids),
+        this.loadAudiences(ids),
+      ]);
+    } catch (error) {
+      this.logger.warn(
+        `could not load campaign delivery: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return rows.map((row) => ({
+        ...row,
+        ...audienceLabel(row.kind, undefined),
+      }));
+    }
+    return rows.map((row) => {
+      const d = delivery.get(row.id) ?? {
+        queued: 0,
+        failed: 0,
+        outbox_rows: 0,
+        read_count: 0,
+        href: null,
+      };
+      const delivered = Number(row.telegram_sent_count) || 0;
+      const aud = audienceLabel(row.kind, audiences.get(row.id));
+      return {
+        ...row,
+        read_count: d.read_count,
+        href: d.href,
+        telegram_delivered: delivered,
+        telegram_queued: d.queued,
+        telegram_failed: d.failed,
+        delivery_status: deliveryStatus(
+          {
+            delivered,
+            queued: d.queued,
+            failed: d.failed,
+            outbox_rows: d.outbox_rows,
+          },
+          true,
+        ),
+        ...aud,
+      };
+    });
+  }
+
+  async summary(query: { from?: string; to?: string }) {
+    const { from, to } = query;
+    if (from && to && from > to) {
+      throw new BadRequestException(
+        'تاریخ شروع باید پیش از پایان یا برابر آن باشد.',
+      );
+    }
+    const [row] = await this.dataSource.query<
+      Array<{
+        campaigns: number;
+        broadcasts: number;
+        episodes: number;
+        inbox: number;
+        delivered: number;
+        queued: number;
+        failed: number;
+        failed_campaigns: number;
+      }>
+    >(
+      `WITH matches AS (
+        SELECT c.id, c.kind, c.recipient_count, c.telegram_sent_count
+        FROM notification_campaigns c
+        WHERE ($1::date IS NULL OR c.created_at >= ($1::date::timestamp AT TIME ZONE 'Asia/Tehran'))
+          AND ($2::date IS NULL OR c.created_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Tehran'))
+      ), ob AS (
+        SELECT o.campaign_id,
+          count(*) FILTER (WHERE o.status IN ('pending', 'claimed'))::int AS queued,
+          count(*) FILTER (WHERE o.status = 'failed')::int AS failed
+        FROM telegram_dm_outbox o
+        JOIN matches m ON m.id = o.campaign_id
+        GROUP BY o.campaign_id
+      )
+      SELECT count(*)::int AS campaigns,
+        count(*) FILTER (WHERE coalesce(c.kind, 'new_episode') = 'broadcast')::int AS broadcasts,
+        count(*) FILTER (WHERE coalesce(c.kind, 'new_episode') = 'new_episode')::int AS episodes,
+        coalesce(sum(m.recipient_count), 0)::int AS inbox,
+        coalesce(sum(m.telegram_sent_count), 0)::int AS delivered,
+        coalesce(sum(ob.queued), 0)::int AS queued,
+        coalesce(sum(ob.failed), 0)::int AS failed,
+        count(*) FILTER (WHERE ob.failed > 0)::int AS failed_campaigns
+      FROM matches m LEFT JOIN ob ON ob.campaign_id = m.id`,
+      [from ?? null, to ?? null],
+    );
+    return {
+      from: from ?? null,
+      to: to ?? null,
+      campaigns: Number(row?.campaigns) || 0,
+      broadcasts: Number(row?.broadcasts) || 0,
+      episodes: Number(row?.episodes) || 0,
+      inbox: Number(row?.inbox) || 0,
+      telegram_delivered: Number(row?.delivered) || 0,
+      telegram_queued: Number(row?.queued) || 0,
+      telegram_failed: Number(row?.failed) || 0,
+      failed_campaigns: Number(row?.failed_campaigns) || 0,
+    };
+  }
+
+  private async loadCampaign(id: string) {
+    if (!/^[0-9a-f-]{36}$/i.test(id))
+      throw new NotFoundException('اعلان پیدا نشد.');
+    const [row] = await this.dataSource.query<NotificationCampaignRow[]>(
+      `SELECT c.id, coalesce(c.kind, 'new_episode') AS kind, c.anime_id,
+        a.title AS anime_title, c.episode_number, c.title, c.message,
+        c.recipient_count, c.telegram_sent_count, c.created_at
+       FROM notification_campaigns c LEFT JOIN anime a ON a.id = c.anime_id
+       WHERE c.id = $1::uuid`,
+      [id],
+    );
+    if (!row) throw new NotFoundException('اعلان پیدا نشد.');
+    return row;
+  }
+
+  private async failedRows(id: string) {
+    return this.dataSource.query<
+      Array<{
+        chat_id: string;
+        error: string | null;
+        attempts: number;
+        created_at: Date | string;
+      }>
+    >(
+      `SELECT chat_id, error, attempts, created_at FROM telegram_dm_outbox
+       WHERE campaign_id = $1::uuid AND status = 'failed'
+       ORDER BY created_at ASC`,
+      [id],
+    );
+  }
+
+  async campaignDetail(id: string) {
+    const row = await this.loadCampaign(id);
+    const [enriched] = await this.withDelivery([row]);
+    const failures = await this.failedRows(id);
+    const groups = new Map<
+      string,
+      { key: string; label: string; temporary: boolean; count: number }
+    >();
+    let retryable = 0;
+    for (const failure of failures) {
+      const reason = classifyDeliveryError(failure.error);
+      if (reason.temporary) retryable += 1;
+      const existing = groups.get(reason.label);
+      if (existing) existing.count += 1;
+      else
+        groups.set(reason.label, {
+          key: reason.key,
+          label: reason.label,
+          temporary: reason.temporary,
+          count: 1,
+        });
+    }
+    const telegramText =
+      row.kind === 'new_episode' ? null : `${row.title}\n${row.message}`;
+    return {
+      ...enriched,
+      telegram_text: telegramText,
+      failure_reasons: [...groups.values()].sort((a, b) => b.count - a.count),
+      retryable_count: retryable,
+    };
+  }
+
+  async exportFailuresCsv(id: string) {
+    await this.loadCampaign(id);
+    const failures = await this.failedRows(id);
+    const lines = ['chat_id,reason,temporary,error,attempts'];
+    for (const failure of failures) {
+      const reason = classifyDeliveryError(failure.error);
+      lines.push(
+        [
+          failure.chat_id,
+          reason.label,
+          reason.temporary ? 'yes' : 'no',
+          failure.error ?? '',
+          failure.attempts ?? 0,
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      );
+    }
+    return { csv: '\uFEFF' + lines.join('\n') + '\n', count: failures.length };
+  }
+
+  async retryFailed(id: string) {
+    await this.loadCampaign(id);
+    const failures = await this.dataSource.query<
+      Array<{ id: string; error: string | null }>
+    >(
+      `SELECT id, error FROM telegram_dm_outbox
+       WHERE campaign_id = $1::uuid AND status = 'failed'`,
+      [id],
+    );
+    const retryIds = failures
+      .filter((row) => classifyDeliveryError(row.error).temporary)
+      .map((row) => row.id);
+    if (!retryIds.length) {
+      throw new BadRequestException('خطای موقتی برای تلاش دوباره وجود ندارد.');
+    }
+    await this.dataSource.query(
+      `UPDATE telegram_dm_outbox
+       SET status = 'pending', claimed_at = NULL, error = NULL
+       WHERE id = ANY($1::uuid[]) AND status = 'failed'`,
+      [retryIds],
+    );
+    return {
+      ok: true,
+      retried: retryIds.length,
+      skipped: failures.length - retryIds.length,
     };
   }
 }
