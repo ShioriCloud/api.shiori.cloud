@@ -923,6 +923,9 @@ export class AutomationService {
     if (!job) throw new NotFoundException('Job not found');
     if (job.progress?.publication)
       throw new BadRequestException('Use review actions');
+    if (job.state === 'LINKED' && job.downloadLink?.trim()) {
+      return this.queueLinkedDraft(job, job.downloadLink);
+    }
     // Recover older jobs left awaiting approval without a usable draft.
     if (job.state === 'AWAITING_APPROVAL' && !job.draftId && job.downloadLink) {
       await this.transitionJob(id, 'NEEDS_REVIEW', {
@@ -2012,48 +2015,53 @@ export class AutomationService {
 
     // Apply the schedule before LIMIT so sleeping jobs cannot starve the queue.
     const idempotencyKey = testMode ? Like('test:%') : Not(Like('test:%'));
-    const candidates = await this.jobRepo.find({
-      where: [
-        {
-          state: In(
-            WORKER_CLAIMABLE_STATES.filter((s) => s !== 'WAITING_FOR_RELEASE'),
-          ),
-          idempotencyKey,
-        },
-        {
-          state: 'WAITING_FOR_RELEASE',
-          idempotencyKey,
-          progress: Raw(
-            (alias) =>
-              `COALESCE((${alias} ->> 'nyaa_next_at')::bigint, 0) <= :due`,
-            { due: Date.now() },
-          ),
-        },
-      ],
-      order: { updatedAt: 'ASC' },
-      take: limit * 3,
-      relations: { anime: true },
+    const claimed = await this.jobRepo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(AutomationJob);
+      // The owner polls again to resume multi-step work. Other owners must
+      // wait for expiry. Filter before LIMIT so busy jobs cannot starve the queue.
+      const claimedAt = Raw(
+        (alias) =>
+          `(${alias} IS NULL OR ${alias} < :staleBefore OR "claimed_by" IS NULL OR "claimed_by" = :worker)`,
+        { staleBefore, worker },
+      );
+      const candidates = await repo.find({
+        where: [
+          {
+            claimedAt,
+            state: In(
+              WORKER_CLAIMABLE_STATES.filter(
+                (s) => s !== 'WAITING_FOR_RELEASE',
+              ),
+            ),
+            idempotencyKey,
+          },
+          {
+            state: 'WAITING_FOR_RELEASE',
+            claimedAt,
+            idempotencyKey,
+            progress: Raw(
+              (alias) =>
+                `COALESCE((${alias} ->> 'nyaa_next_at')::bigint, 0) <= :due`,
+              { due: Date.now() },
+            ),
+          },
+        ],
+        order: { updatedAt: 'ASC', id: 'ASC' },
+        take: limit,
+        lock: { mode: 'pessimistic_write', onLocked: 'skip_locked' },
+      });
+      for (const job of candidates) {
+        job.claimedAt = new Date();
+        job.claimedBy = worker;
+        job.updatedAt = new Date();
+      }
+      return repo.save(candidates);
     });
-
-    const claimed: AutomationJob[] = [];
-    for (const job of candidates) {
-      if (claimed.length >= limit) break;
-      const stale =
-        !job.claimedAt ||
-        job.claimedAt < staleBefore ||
-        job.claimedBy === worker;
-      if (job.claimedBy && job.claimedBy !== worker && !stale) continue;
-
-      job.claimedAt = new Date();
-      job.claimedBy = worker;
-      job.updatedAt = new Date();
-      await this.jobRepo.save(job);
-      claimed.push(job);
-    }
 
     const profiles = new Map<string, AnimeSourceProfile>();
     const submissions = new Map<string, SubtitleSubmission>();
     for (const j of claimed) {
+      j.anime = await this.requireAnime(j.animeId);
       if (!profiles.has(j.animeId)) {
         const p = await this.profileRepo.findOne({
           where: { animeId: j.animeId },
@@ -2130,6 +2138,20 @@ export class AutomationService {
     }
     if (isTest(job) !== (body.test_mode === true))
       throw new BadRequestException('Worker mode mismatch');
+    // A replay can race an admin retry. Never write a second LINKED
+    // transition over the result of a render that has already started.
+    if (job.state === 'LINKED' && body.state === 'LINKED' && job.downloadLink) {
+      if (
+        body.download_link !== job.downloadLink ||
+        (body.archive_file_key != null &&
+          body.archive_file_key !== job.archiveFileKey)
+      )
+        throw new BadRequestException('Archive receipt mismatch');
+      return {
+        ok: true as const,
+        job: await this.queueLinkedDraft(job, job.downloadLink),
+      };
+    }
     const patch: Partial<AutomationJob> = {};
     if (body.progress) {
       if (
@@ -2198,6 +2220,29 @@ export class AutomationService {
   }
 
   private async queueLinkedDraft(job: AutomationJob, link: string) {
+    return this.jobRepo.manager.transaction(async (manager) => {
+      const service = this.scoped(manager);
+      const current = await service.jobRepo.findOne({
+        where: { id: job.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!current) throw new NotFoundException('Job not found');
+      if (current.progress?.publication || current.state === 'TEST_COMPLETED')
+        return service.toJobDto(current);
+      if (
+        current.downloadLink !== link ||
+        !(
+          current.state === 'LINKED' ||
+          (current.state === 'NEEDS_REVIEW' &&
+            current.errorCode === 'draft_failed')
+        )
+      )
+        throw new BadRequestException('Linked job changed');
+      return service.renderLinkedDraft(current, link);
+    });
+  }
+
+  private async renderLinkedDraft(job: AutomationJob, link: string) {
     const id = job.id;
     try {
       if (isTest(job)) {

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { FindOperator } from 'typeorm';
 import type { AutomationJob, SubtitleSubmission } from '../../entities';
 import type { AutomationJobState } from '../../entities/automation-job.entity';
@@ -59,7 +60,10 @@ function table<T extends { id: string }>(prefix: string) {
     rows,
     find,
     findOne: (q: { where: Where }) => find(q)[0] ?? null,
-    create: (data: Partial<T>) => ({ id: prefix + (rows.size + 1), ...data }),
+    create: (data: Partial<T>) => ({
+      id: prefix === 'job' ? randomUUID() : prefix + (rows.size + 1),
+      ...data,
+    }),
     save: (row: T) => {
       rows.set(row.id, structuredClone(row));
       return row;
@@ -73,9 +77,59 @@ function fixture() {
   const anime = { id: 'series', title: 'Series' };
   const render = jest.fn().mockResolvedValue({
     preview: 'Series 03',
-    poster: { media_id: 'poster' },
+    poster: { media_id: randomUUID() },
   });
   const events = jest.fn();
+  // Model transaction boundaries and SKIP LOCKED across snapshot reads.
+  const locked = new Set<string>();
+  let tail = Promise.resolve();
+  const jobManager = {
+    async transaction(run: (manager: unknown) => Promise<unknown>) {
+      const held: string[] = [];
+      const previous = tail;
+      let release!: () => void;
+      tail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const repo = {
+        find(opts: {
+          where: Record<string, any>[];
+          take: number;
+          lock: unknown;
+        }) {
+          expect(opts.lock).toEqual({
+            mode: 'pessimistic_write',
+            onLocked: 'skip_locked',
+          });
+          const { worker, staleBefore } =
+            opts.where[0].claimedAt.objectLiteralParameters;
+          const rows = jobs
+            .find({ where: opts.where.map(({ claimedAt, ...rest }) => rest) })
+            .filter(
+              (j) =>
+                !locked.has(j.id) &&
+                (!j.claimedAt ||
+                  j.claimedAt < staleBefore ||
+                  !j.claimedBy ||
+                  j.claimedBy === worker),
+            )
+            .slice(0, opts.take);
+          for (const row of rows) {
+            locked.add(row.id);
+            held.push(row.id);
+          }
+          return rows;
+        },
+        save: (rows: AutomationJob[]) => rows.map(jobs.save),
+      };
+      try {
+        return await run({ getRepository: () => repo, previous });
+      } finally {
+        held.forEach((id) => locked.delete(id));
+        release();
+      }
+    },
+  };
   // Only model replay of the exact submission here, not SQL pairing of ASS/ZIP.
   const paired = () => {
     let submission: string | undefined;
@@ -109,7 +163,17 @@ function fixture() {
       animeRepo: { findOne: () => anime },
       profileRepo: { findOne: () => null },
       subRepo: subs,
-      jobRepo: { ...jobs, createQueryBuilder: paired },
+      scoped: ({ previous }: { previous: Promise<void> }) =>
+        Object.assign(Object.create(api), {
+          jobRepo: {
+            ...jobs,
+            findOne: async (q: Parameters<typeof jobs.findOne>[0]) => {
+              await previous;
+              return jobs.findOne(q);
+            },
+          },
+        }),
+      jobRepo: { ...jobs, manager: jobManager, createQueryBuilder: paired },
       eventRepo: { create: (e: unknown) => e, save: events },
       channelDrafts: { createFromEpisode: render },
       logger: { warn: jest.fn() },
@@ -321,8 +385,8 @@ it.each([true, false])(
   },
 );
 
-describe('known recovery gaps (change expectations when fixing)', () => {
-  it('two workers reading before either save can receive the same job', async () => {
+describe('concurrent claim and recovery', () => {
+  it('keeps a single owner until lease expiry', async () => {
     const f = fixture();
     await f.bot.ingestSubtitle(post);
     const [a, b] = await Promise.all([
@@ -330,33 +394,81 @@ describe('known recovery gaps (change expectations when fixing)', () => {
       f.claim(false, 'second'),
     ]);
     expect(a.items).toHaveLength(1);
-    expect(b.items).toMatchObject([
-      { id: a.items[0].id, claimed_by: 'second' },
-    ]);
+    expect(b.items).toHaveLength(0);
     expect(a.items[0].claimed_by).toBe('first');
+    expect((await f.claim(false, 'second')).items).toHaveLength(0);
+    expect((await f.claim(false, 'first')).items).toHaveLength(1);
+    f.jobs.rows.get(a.items[0].id)!.claimedAt = new Date(0);
+    expect((await f.claim(false, 'second')).items[0].claimed_by).toBe('second');
   });
 
-  it('cannot reclaim or admin-retry LINKED after interruption before rendering', async () => {
-    const f = fixture();
-    await f.bot.ingestSubtitle(post);
-    const [job] = (await f.claim()).items;
-    const linked = await f.archive(job.id);
-    f.events.mockRejectedValueOnce(new Error('event store offline'));
-    await expect(linked()).rejects.toThrow('event store offline');
-    expect(f.jobs.rows.get(job.id)).toMatchObject({
-      state: 'LINKED',
-      downloadLink: link,
-    });
-    expect(f.render).not.toHaveBeenCalled();
-    expect((await f.claim()).items).toHaveLength(0);
-    await expect(f.api.retryJob(job.id)).rejects.toThrow('not retryable');
-    // A still-running worker with the original receipt can replay it.
-    await expect(linked()).resolves.toMatchObject({
-      job: { state: 'DRAFT_QUEUED' },
-    });
-    expect(f.upload).toHaveBeenCalledTimes(1);
-    expect(f.render).toHaveBeenCalledTimes(1);
-  });
+  it.each([false, true])(
+    'recovers interrupted LINKED exactly once (test=%s)',
+    async (test) => {
+      const f = fixture();
+      if (test) await f.bot.ingestTest(post);
+      else await f.bot.ingestSubtitle(post);
+      const [job] = (await f.claim(test)).items;
+      const linked = await f.archive(job.id, test);
+      f.events.mockRejectedValueOnce(new Error('event store offline'));
+      await expect(linked()).rejects.toThrow('event store offline');
+      expect(f.jobs.rows.get(job.id)).toMatchObject({
+        state: 'LINKED',
+        downloadLink: link,
+      });
+      expect(f.render).not.toHaveBeenCalled();
+      expect((await f.claim(test)).items).toHaveLength(0);
+      await expect(
+        f.bot.progress(job.id, {
+          state: 'LINKED',
+          test_mode: test,
+          download_link: link + '-changed',
+        }),
+      ).rejects.toThrow('Archive receipt mismatch');
+      const results = await Promise.all([
+        f.api.retryJob(job.id),
+        f.api.retryJob(job.id),
+        linked().then((result) => result.job),
+      ]);
+      expect(results.map((j) => j.state)).toEqual(
+        Array(3).fill(test ? 'TEST_COMPLETED' : 'DRAFT_QUEUED'),
+      );
+      const { item } = await f.review.claim('reviewer');
+      if (test) {
+        expect(item).toBeNull();
+      } else {
+        // Simulate premiumPublish's preview checks without a Telegram client.
+        const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+        expect(item).toMatchObject({
+          job_id: job.id,
+          phase: 'preview',
+          worker: 'reviewer',
+          test_mode: false,
+          channel_id: settings.PREMIUM_PUBLISH_CHANNEL,
+          test_channel: settings.PREMIUM_TEST_CHANNEL,
+          caption: 'Series 03',
+        });
+        for (const id of [
+          item!.job_id,
+          item!.review_id,
+          item!.poster?.media_id,
+        ])
+          expect(id).toMatch(uuid);
+        await f.review.delivered(job.id, {
+          worker: 'reviewer',
+          phase: 'preview',
+          review_id: item!.review_id,
+          channel_id: item!.test_channel,
+          message_id: 42,
+          photo_id: '123',
+        });
+        expect(f.jobs.rows.get(job.id)?.state).toBe('AWAITING_APPROVAL');
+        expect((await f.review.claim('reviewer')).item).toBeNull();
+      }
+      expect(f.upload).toHaveBeenCalledTimes(1);
+      expect(f.render).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 it('keeps a cancelled test out of both queues after a mode change', async () => {

@@ -22,10 +22,12 @@ function setup(state = 'ARCHIVING') {
     Object.create(AutomationService.prototype),
     {
       jobRepo: {
+        manager: { transaction: (run: () => unknown) => run() },
         findOne: async () => ({ ...job }),
         save: async (j: object) => Object.assign(job, j),
       },
       eventRepo: { create: (event: object) => event, save: jest.fn() },
+      scoped: () => service,
       queueLiveStatus: async (j: object) => j,
       logger: { warn: jest.fn() },
       channelDrafts: previews,
@@ -295,6 +297,12 @@ it('isolates a test subtitle even when re-submitted through normal intake', asyn
     findOne: jest.fn().mockResolvedValueOnce(null).mockResolvedValue(sub),
   };
   const jobRepo = {
+    manager: {
+      transaction: (run: (manager: object) => unknown) =>
+        run({
+          getRepository: () => ({ find: jobRepo.find, save: async () => [] }),
+        }),
+    },
     create: (data: object) => ({ id: 'test-job', ...data }),
     save: async (data: object) => data,
     findOne: jest.fn().mockResolvedValue(null),
