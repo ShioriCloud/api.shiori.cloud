@@ -48,6 +48,17 @@ export class ListNotificationCampaignsQueryDto {
   @Matches(/^(?!0000)\d{4}-\d{2}-\d{2}$/)
   @IsISO8601({ strict: true })
   to?: string;
+
+  @IsOptional()
+  @IsIn(['failed'])
+  delivery?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => Number.parseInt(String(value), 10))
+  @IsInt()
+  @Min(1)
+  @Max(100000)
+  page?: number;
 }
 
 export class SendBroadcastDto {
@@ -62,7 +73,7 @@ export class SendBroadcastDto {
   href?: string;
 
   /** 'all' | 'airing_reminder' | 'in_list' — who receives the notification */
-  @IsIn(['all','airing_reminder','in_list'])
+  @IsIn(['all', 'airing_reminder', 'in_list'])
   audience!: string;
 
   @IsOptional()

@@ -2,9 +2,11 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import {
   Anime,
+  BotSetting,
   AnimeEpisode,
   NotificationCampaign,
   TelegramUser,
+  TelegramDmOutbox,
   UserAnimeAiringReminder,
   UserNotification,
 } from '../../entities';
@@ -24,6 +26,8 @@ import { NotificationsAdminService } from './notifications-admin.service';
       UserAnimeAiringReminder,
       UserNotification,
       TelegramUser,
+      BotSetting,
+      TelegramDmOutbox,
     ]),
   ],
   controllers: [NotificationsAdminController],
