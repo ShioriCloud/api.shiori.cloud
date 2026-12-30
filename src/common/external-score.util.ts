@@ -418,7 +418,11 @@ export const externalHttpGetJson = async (
 export const anilistGraphqlRequest = async (
   query: string,
   variables: Record<string, unknown>,
-  options?: { singleAttempt?: boolean; timeoutMs?: number },
+  options?: {
+    singleAttempt?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
 ): Promise<{ ok: boolean; status: number; json: unknown; error?: string }> =>
   (options?.singleAttempt ? requestJson : requestJsonWithRetry)(
     'https://graphql.anilist.co',

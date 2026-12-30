@@ -35,8 +35,11 @@ const readGraphqlErrors = (json: unknown): string | null => {
 const parseGraphql = async <T>(
   query: string,
   variables: Record<string, unknown>,
+  options?: { signal?: AbortSignal },
 ): Promise<T> => {
-  const result = await anilistGraphqlRequest(query, variables);
+  const result = await anilistGraphqlRequest(query, variables, {
+    signal: options?.signal,
+  });
   if (!result.ok) {
     throw new AnilistClientError(
       result.error ?? `AniList HTTP ${result.status}`,
@@ -122,6 +125,7 @@ export const fetchMalScoreByAnilistMalId = async (
 /** AniList averageScore is 0–100. Batches up to 50 IDs per request. */
 export const fetchAnilistScoresByIds = async (
   anilistIds: number[],
+  options?: { signal?: AbortSignal },
 ): Promise<AnilistScoreRow[]> => {
   const ids = [
     ...new Set(
@@ -141,7 +145,7 @@ export const fetchAnilistScoresByIds = async (
         title?: AnilistTitle | null;
       } | null> | null;
     } | null;
-  }>(SCORES_BY_IDS_QUERY, { ids, page: 1, perPage });
+  }>(SCORES_BY_IDS_QUERY, { ids, page: 1, perPage }, options);
 
   return (data.Page?.media ?? [])
     .map((row) => {
