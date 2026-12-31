@@ -847,11 +847,14 @@ async function exerciseHttp(db?: DataSource) {
       const target = { id: disney.id, title, episode: 2 };
       const preview = title + ' - 02';
       f.render.mockResolvedValueOnce({ preview });
+      let releaseDue = 0;
       const step = jest.fn(
         async (_cfg: unknown, job: { id: string; state: string }) => {
           expect(job.id).toBe(disney.id);
           const states = [
             'ELIGIBLE',
+            'SEARCHING',
+            'WAITING_FOR_RELEASE',
             'SEARCHING',
             'DOWNLOAD_QUEUED',
             'DOWNLOADING',
@@ -862,12 +865,21 @@ async function exerciseHttp(db?: DataSource) {
             'ARCHIVING',
             'LINKED',
           ];
-          const index = states.indexOf(job.state);
-          expect(index).toBe(step.mock.calls.length - 1);
+          const index = step.mock.calls.length - 1;
+          expect(job.state).toBe(states[index]);
+          if (job.state === 'WAITING_FOR_RELEASE') {
+            expect(releaseDue).toBeGreaterThan(0);
+            expect(Date.now()).toBeGreaterThanOrEqual(releaseDue);
+          }
           const state = states[index + 1];
+          const now = Date.now();
+          if (state === 'WAITING_FOR_RELEASE') releaseDue = now + 1500;
           await request('jobs/' + job.id + '/progress', {
             state,
             test_mode: true,
+            ...(state === 'WAITING_FOR_RELEASE'
+              ? { progress: { nyaa_wait_started_at: now, nyaa_next_at: releaseDue } }
+              : {}),
             ...(state === 'LINKED'
               ? { ...f.upload(), create_draft: false }
               : {}),
@@ -885,7 +897,7 @@ async function exerciseHttp(db?: DataSource) {
       await expect(runSingleTest(cfg, target, step)).resolves.toBe(
         'TEST_COMPLETED',
       );
-      expect(step).toHaveBeenCalledTimes(9);
+      expect(step).toHaveBeenCalledTimes(11);
       expect(
         responses.slice(start).some(([p]) => p.startsWith('jobs/claim')),
       ).toBe(false);
