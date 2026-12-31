@@ -492,6 +492,7 @@ async function exerciseHttp(db?: DataSource) {
       id: number,
       caption: string,
       fileName = 'Series - 03 [Shiori].ass',
+      fileIdentity = id,
     ) =>
       routeSubtitleChannel({
         chat: { id: Number(post.telegram_chat_id) },
@@ -501,8 +502,8 @@ async function exerciseHttp(db?: DataSource) {
           caption,
           document: {
             file_name: fileName,
-            file_id: 'file-' + id,
-            file_unique_id: 'unique-' + id,
+            file_id: 'file-' + fileIdentity,
+            file_unique_id: 'unique-' + fileIdentity,
             file_size: 128,
             mime_type: 'text/plain',
           },
@@ -777,7 +778,38 @@ async function exerciseHttp(db?: DataSource) {
       );
       const title =
         'Disney Twisted-Wonderland: The Animation - Episode of Savanaclaw';
-      const disney = await add(title, 2, 20, 'zip');
+      // Recreate a deleted test job from fresh Telegram posts. Keep the old
+      // matched ZIP/ASS rows, including the original Telegram file identities.
+      const previous = await add(title, 2, 20, 'zip');
+      const pair = (id: number, ext: 'ass' | 'zip') =>
+        intake(id, '#test', title + ' - 02 [Shiori].' + ext, ext === 'zip' ? 20 : 21);
+      await pair(21, 'ass');
+      const jobs = db.getRepository(AutomationJob);
+      const scope = { animeId: previous.animeId };
+      expect(await jobs.countBy(scope)).toBe(1);
+      const history = () =>
+        db.query(
+          `SELECT xmin::text AS version, * FROM subtitle_submissions
+           WHERE anime_id=$1 AND telegram_message_id IN (20,21) ORDER BY id`,
+          [previous.animeId],
+        );
+      const original = await history();
+      expect(original).toHaveLength(2);
+      await jobs.delete(previous.id);
+      await pair(22, 'zip');
+      await pair(23, 'ass');
+      expect(await history()).toEqual(original);
+      expect(await jobs.countBy(scope)).toBe(1);
+      const disney = await jobs.findOneByOrFail(scope);
+      expect(disney.id).not.toBe(previous.id);
+      expect(disney.idempotencyKey).toBe('test:' + disney.subtitleSubmissionId);
+      expect(
+        await db.query(
+          `SELECT match_note FROM subtitle_submissions
+           WHERE anime_id=$1 AND telegram_message_id=23`,
+          [previous.animeId],
+        ),
+      ).toEqual([{ match_note: 'paired:' + disney.id }]);
       const snapshot = () =>
         db.query(
           `SELECT j.xmin::text AS version,j.*,to_jsonb(s) AS sub,
