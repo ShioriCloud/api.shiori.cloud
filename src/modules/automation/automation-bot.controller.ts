@@ -22,12 +22,16 @@ export class AutomationBotController {
   @Post('subtitle-submissions')
   @ApiOperation({ summary: 'Ingest translator subtitle from tel-bot' })
   ingestSubtitle(@Body() body: Record<string, unknown>) {
-    return this.automation.serializeIntake(s => s.ingestSubtitleSubmission(body ?? {}));
+    return this.automation.serializeIntake((s) =>
+      s.ingestSubtitleSubmission(body ?? {}),
+    );
   }
 
   @Post('test-submissions')
   ingestTest(@Body() body: Record<string, unknown>) {
-    return this.automation.serializeIntake(s => s.ingestSubtitleSubmission(body ?? {}, true));
+    return this.automation.serializeIntake((s) =>
+      s.ingestSubtitleSubmission(body ?? {}, true),
+    );
   }
 
   @Get('jobs/claim')
@@ -43,6 +47,27 @@ export class AutomationBotController {
       limit ? Number(limit) : undefined,
       testMode === 'true',
     );
+  }
+
+  // A separate route prevents an older server from ignoring a new filter
+  // on the general claim endpoint and reserving unrelated jobs.
+  @Post('jobs/:id/claim-test')
+  @ApiOperation({ summary: 'Claim one specific test job without fallback' })
+  claimTest(
+    @Param('id') id: string,
+    @Body()
+    body: {
+      workerId: string;
+      test_mode: boolean;
+      anime_id: string;
+      episode_number: number;
+    },
+  ) {
+    return this.automation.claimJobs(body?.workerId, 1, body?.test_mode, {
+      id,
+      animeId: body?.anime_id,
+      episodeNumber: body?.episode_number,
+    });
   }
 
   @Get('jobs/pending-publish')

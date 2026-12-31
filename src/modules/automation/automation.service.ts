@@ -2004,8 +2004,29 @@ export class AutomationService {
 
   // ── Worker claim / progress ─────────────────────────────────────
 
-  async claimJobs(workerId: string, limitRaw?: number, testMode = false) {
-    const limit = Math.min(10, Math.max(1, Number(limitRaw) || 3));
+  async claimJobs(
+    workerId: string,
+    limitRaw?: number,
+    testMode = false,
+    target?: { id: string; animeId: string; episodeNumber: number },
+  ) {
+    if (target !== undefined) {
+      const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+      if (
+        testMode !== true ||
+        typeof workerId !== 'string' ||
+        !workerId.trim() ||
+        workerId.length > 120 ||
+        typeof target?.id !== 'string' ||
+        !uuid.test(target.id) ||
+        typeof target.animeId !== 'string' ||
+        !uuid.test(target.animeId) ||
+        !Number.isSafeInteger(target.episodeNumber) ||
+        target.episodeNumber < 1
+      )
+        throw new BadRequestException('Invalid single test claim');
+    }
+    const limit = target ? 1 : Math.min(10, Math.max(1, Number(limitRaw) || 3));
     const worker = String(workerId || 'worker').slice(0, 120);
     if (!testMode) {
       this.lastWorkerSeenAt = new Date().toISOString();
@@ -2027,6 +2048,7 @@ export class AutomationService {
       const candidates = await repo.find({
         where: [
           {
+            ...target,
             claimedAt,
             state: In(
               WORKER_CLAIMABLE_STATES.filter(
@@ -2036,6 +2058,7 @@ export class AutomationService {
             idempotencyKey,
           },
           {
+            ...target,
             state: 'WAITING_FOR_RELEASE',
             claimedAt,
             idempotencyKey,

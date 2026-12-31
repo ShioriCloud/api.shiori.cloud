@@ -488,7 +488,11 @@ async function exerciseHttp(db?: DataSource) {
         resolve(root, 'src/services/subtitleIntakeService.js'),
       ).routeSubtitleChannel;
     });
-    const intake = (id: number, caption: string) =>
+    const intake = (
+      id: number,
+      caption: string,
+      fileName = 'Series - 03 [Shiori].ass',
+    ) =>
       routeSubtitleChannel({
         chat: { id: Number(post.telegram_chat_id) },
         telegram: { sendMessage: sent },
@@ -496,7 +500,7 @@ async function exerciseHttp(db?: DataSource) {
           message_id: id,
           caption,
           document: {
-            file_name: 'Series - 03 [Shiori].ass',
+            file_name: fileName,
             file_id: 'file-' + id,
             file_unique_id: 'unique-' + id,
             file_size: 128,
@@ -737,6 +741,136 @@ async function exerciseHttp(db?: DataSource) {
     }
     expect(f.render).toHaveBeenCalledTimes(2);
     expect(f.upload).toHaveBeenCalledTimes(2);
+    if (db && adapter) {
+      const { runSingleTest } = require(
+        resolve(process.env.SHIORI_WORKER_ROOT!, 'src/singleTestJob.js'),
+      );
+      const add = async (
+        title: string,
+        episode: number,
+        msg: number,
+        extension: string,
+      ) => {
+        const anime = await db.getRepository(Anime).save({ title });
+        await db
+          .getRepository(AnimeAutomationConfig)
+          .save({ animeId: anime.id, status: 'active' });
+        await intake(
+          msg,
+          '#test',
+          title +
+            ' - ' +
+            String(episode).padStart(2, '0') +
+            ' [Shiori].' +
+            extension,
+        );
+        return db
+          .getRepository(AutomationJob)
+          .findOneByOrFail({ animeId: anime.id });
+      };
+      // The non-target is first in queue, so a general claim with limit=1 is wrong.
+      const other = await add(
+        'The Detective Is Already Dead Season 2',
+        13,
+        19,
+        'ass',
+      );
+      const title =
+        'Disney Twisted-Wonderland: The Animation - Episode of Savanaclaw';
+      const disney = await add(title, 2, 20, 'zip');
+      const snapshot = () =>
+        db.query(
+          `SELECT j.xmin::text AS version,j.*,to_jsonb(s) AS sub,
+        (SELECT jsonb_agg(e ORDER BY e.id) FROM automation_job_events e WHERE e.job_id=j.id) AS events
+        FROM automation_jobs j JOIN subtitle_submissions s ON s.id=j.subtitle_submission_id WHERE j.id=$1`,
+          [other.id],
+        );
+      const before = await snapshot();
+      expect(before).toMatchObject([
+        { state: 'ELIGIBLE', claimed_at: null, claimed_by: null },
+      ]);
+      const path = 'jobs/' + disney.id + '/claim-test';
+      const args = {
+        workerId: 'single',
+        test_mode: true,
+        anime_id: disney.animeId,
+        episode_number: 2,
+      };
+      await request(path, { ...args, test_mode: false }, 400);
+      await request('jobs/invalid/claim-test', args, 400);
+      expect(
+        (await request(path, { ...args, episode_number: 13 })).items,
+      ).toEqual([]);
+      expect(
+        (await request('jobs/' + randomUUID() + '/claim-test', args)).items,
+      ).toEqual([]);
+      const cfg = {
+        apiBaseUrl: origin,
+        botApiToken: auth,
+        testMode: true,
+        workerId: 'single',
+        paths: { state: await mkdtemp(resolve(tmpdir(), 'shiori-single-')) },
+        pollIntervalMs: 1,
+      };
+      const target = { id: disney.id, title, episode: 2 };
+      const preview = title + ' - 02';
+      f.render.mockResolvedValueOnce({ preview });
+      const step = jest.fn(
+        async (_cfg: unknown, job: { id: string; state: string }) => {
+          expect(job.id).toBe(disney.id);
+          const states = [
+            'ELIGIBLE',
+            'SEARCHING',
+            'DOWNLOAD_QUEUED',
+            'DOWNLOADING',
+            'DOWNLOADED',
+            'MUXING',
+            'VALIDATING',
+            'READY_FOR_ARCHIVE',
+            'ARCHIVING',
+            'LINKED',
+          ];
+          const index = states.indexOf(job.state);
+          expect(index).toBe(step.mock.calls.length - 1);
+          const state = states[index + 1];
+          await request('jobs/' + job.id + '/progress', {
+            state,
+            test_mode: true,
+            ...(state === 'LINKED'
+              ? { ...f.upload(), create_draft: false }
+              : {}),
+          });
+        },
+      );
+      const start = responses.length;
+      await expect(
+        runSingleTest(cfg, { ...target, id: other.id }, step),
+      ).rejects.toThrow('Unexpected single test job');
+      expect(step).not.toHaveBeenCalled();
+      await expect(runSingleTest(cfg, target, step)).resolves.toBe(
+        'TEST_COMPLETED',
+      );
+      await expect(runSingleTest(cfg, target, step)).resolves.toBe(
+        'TEST_COMPLETED',
+      );
+      expect(step).toHaveBeenCalledTimes(9);
+      expect(
+        responses.slice(start).some(([p]) => p.startsWith('jobs/claim')),
+      ).toBe(false);
+      expect((await request(path, args)).items).toEqual([]);
+      expect(await snapshot()).toEqual(before);
+      const completed = await db
+        .getRepository(AutomationJob)
+        .findOneByOrFail({ id: disney.id });
+      expect(completed.state).toBe('TEST_COMPLETED');
+      expect(completed.progress.test_preview).toBe(preview);
+      expect(f.render).toHaveBeenLastCalledWith(disney.animeId, 2, {
+        testLink: link,
+      });
+      expect(completed.progress.publication).toBeUndefined();
+      expect(f.upload).toHaveBeenCalledTimes(3);
+      expect(f.render).toHaveBeenCalledTimes(3);
+    }
     expect(f.notify).not.toHaveBeenCalled();
     expect(sent).not.toHaveBeenCalled();
   } finally {
