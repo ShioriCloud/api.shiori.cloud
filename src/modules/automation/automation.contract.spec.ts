@@ -914,6 +914,167 @@ async function exerciseHttp(db?: DataSource) {
       expect(completed.progress.publication).toBeUndefined();
       expect(f.upload).toHaveBeenCalledTimes(3);
       expect(f.render).toHaveBeenCalledTimes(3);
+      // Optional local media fixture. Only the encoder, muxer and probe run as subprocesses.
+      if (env.SHIORI_ENCODE_FIXTURE) {
+        const { readFile, writeFile } = await import('node:fs/promises');
+        const { execFileSync } = await import('node:child_process');
+        const root = resolve(env.SHIORI_ENCODE_FIXTURE);
+        const worker = (name: string) =>
+          resolve(env.SHIORI_WORKER_ROOT!, 'src', name + '.js');
+        const animeTitle = 'Mission Yozakura Family Season 2 Part 2';
+        const y = await add(animeTitle, 24, 44, 'ass');
+        const preset = JSON.parse(
+          await readFile(env.SHIORI_ENCODE_PRESET!, 'utf8'),
+        );
+        const plan = {
+          mode: 'encode',
+          group: 'ToonsHub',
+          waitMinutes: 60,
+          preset,
+          rules: [
+            {
+              source: 'encode',
+              title: 'Mission Yozakura Family',
+              from: 13,
+              to: 24,
+              first: 13,
+              season: 2,
+              part: 0,
+            },
+          ],
+        };
+        await api.upsertSourceProfile(y.animeId, {
+          extra: { processing: plan },
+        });
+        const work = await mkdtemp(resolve(tmpdir(), 'shiori-encode-'));
+        const sub = resolve(work, 'sample.srt');
+        await writeFile(
+          sub,
+          '1\n00:00:00,100 --> 00:00:02,000\nآزمایش قسمت ۲۴\n',
+          { flag: 'wx' },
+        );
+        const options = {
+          ...cfg,
+          paths: { ...cfg.paths, work, out: work },
+          archiveUpload: { mtprotoEnabled: true },
+          handbrakePath: resolve(root, 'HandBrakeCLI.exe'),
+          mkvmergePath: env.SHIORI_MKVMERGE,
+        };
+        const name =
+          '[ToonsHub] Mission Yozakura Family S02E24 1080p DSNP WEB-DL AAC2.0 H.264 (Yozakura-san Chi no Daisakusen, Multi-Subs)';
+        const search = require(worker('nyaaSearch'));
+        const lookup = jest
+          .spyOn(search, 'searchReleasesForJob')
+          .mockImplementation(async (...args: unknown[]) => {
+            expect(search.buildSearchQueries(args[0], args[1])[0]).toBe(
+              'Mission Yozakura Family S02E24',
+            );
+            return [{ name, seeders: 1, magnet: 'mock-local-only' }];
+          });
+        // Keep the entire fixture directory, including mux scratch.
+        const preserve = jest
+          .spyOn(require(worker('fsUtil')), 'rmrf')
+          .mockImplementation(async () => {});
+        const { processJobStep } = require(worker('jobRunner'));
+        const seen: string[] = [];
+        const preview24 = animeTitle + ' - E24';
+        f.render.mockResolvedValueOnce({ preview: preview24 });
+        try {
+          await expect(
+            runSingleTest(
+              options,
+              { id: y.id, title: animeTitle, episode: 24 },
+              async (
+                local: unknown,
+                j: {
+                  id: string;
+                  state: string;
+                  selected_release_name: string;
+                  output_path: string;
+                  source_profile: { extra: { processing: unknown } };
+                },
+              ) => {
+                expect(j.id).toBe(y.id);
+                expect(j.source_profile.extra.processing).toEqual(plan);
+                expect(seen).not.toContain(j.state);
+                seen.push(j.state);
+                const advance = (state: string, patch = {}) =>
+                  request('jobs/' + j.id + '/progress', {
+                    test_mode: true,
+                    state,
+                    ...patch,
+                  });
+                switch (j.state) {
+                  case 'DOWNLOAD_QUEUED':
+                    expect(j.selected_release_name).toBe(name);
+                    return advance('DOWNLOADING');
+                  case 'DOWNLOADING':
+                    return advance('DOWNLOADED', {
+                      download_path: resolve(root, 'yoza-test.mkv'),
+                    });
+                  case 'READY_FOR_ARCHIVE': {
+                    const probe = JSON.parse(
+                      execFileSync(
+                        'ffprobe',
+                        [
+                          '-v',
+                          'error',
+                          '-show_entries',
+                          'stream=codec_name:stream_tags=language',
+                          '-of',
+                          'json',
+                          j.output_path,
+                        ],
+                        { encoding: 'utf8' },
+                      ),
+                    );
+                    expect(probe.streams).toEqual(
+                      expect.arrayContaining([
+                        expect.objectContaining({ codec_name: 'h264' }),
+                        expect.objectContaining({ codec_name: 'aac' }),
+                        expect.objectContaining({
+                          codec_name: 'subrip',
+                          tags: expect.objectContaining({ language: 'per' }),
+                        }),
+                      ]),
+                    );
+                    return advance('ARCHIVING');
+                  }
+                  case 'ARCHIVING':
+                    return advance('LINKED', {
+                      ...f.upload(),
+                      create_draft: false,
+                    });
+                  default:
+                    expect([
+                      'ELIGIBLE',
+                      'DOWNLOADED',
+                      'ENCODING',
+                      'MUXING',
+                      'VALIDATING',
+                    ]).toContain(j.state);
+                    return processJobStep(
+                      local,
+                      { ...j, subtitle: { stored_path: sub } },
+                      () => {},
+                      async () => {},
+                    );
+                }
+              },
+            ),
+          ).resolves.toBe('TEST_COMPLETED');
+          expect(seen).toContain('ENCODING');
+          const done = await db
+            .getRepository(AutomationJob)
+            .findOneByOrFail({ id: y.id });
+          expect(done.progress.test_preview).toBe(preview24);
+          expect(done.progress.publication).toBeUndefined();
+          expect(await snapshot()).toEqual(before);
+        } finally {
+          lookup.mockRestore();
+          preserve.mockRestore();
+        }
+      }
     }
     expect(f.notify).not.toHaveBeenCalled();
     expect(sent).not.toHaveBeenCalled();

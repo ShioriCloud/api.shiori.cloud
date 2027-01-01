@@ -89,7 +89,7 @@ it('blocks general admins before accessing a job and allows explicit additions o
       });
     const db = new DataSource({
       type: 'postgres',
-      url: 'postgres://postgres@127.0.0.1:55374/shiori_review_test',
+      // The isolated cluster supplies a random loopback port and credentials.
       synchronize: true,
       entities: [
         schema(
@@ -162,13 +162,33 @@ it('blocks general admins before accessing a job and allows explicit additions o
     const s = service(db);
     const aid = '9abbeb1a-de0e-4c54-a4e9-9513481dc553';
     const jobId = '254a7966-574b-4084-8b14-b5c605175b17';
+    let finish: () => void;
+    let lifecycle: Promise<void>;
     beforeAll(async () => {
-      await db.initialize();
-      await db.manager.insert(Anime, { id: aid, title: 'Juukishi' });
-    });
+      const { withIsolatedPostgres } = await import('../../../scripts/test-automation-pg');
+      const untilDone = new Promise<void>(resolve => { finish = resolve; });
+      await new Promise<void>((ready, reject) => {
+        lifecycle = withIsolatedPostgres(async cluster => {
+          const opts = cluster.options;
+          if (opts.type !== 'postgres' || opts.host !== '127.0.0.1') throw Error('Expected isolated PostgreSQL');
+          const { host, port, username, password, database } = opts;
+          db.setOptions({ host, port, username, password, database });
+          try {
+            await db.initialize();
+            await db.manager.insert(Anime, { id: aid, title: 'Juukishi' });
+            ready();
+            await untilDone;
+          } finally {
+            if (db.isInitialized) await db.destroy();
+          }
+        });
+        lifecycle.catch(reject);
+      });
+    }, 60000);
     afterAll(async () => {
-      if (db.isInitialized) await db.destroy();
-    });
+      finish?.();
+      await lifecycle;
+    }, 30000);
     it('pairs repeated Ranma batches with rotated IDs and respects mode, chat and corrections', async () => {
       const svc = Object.assign(Object.create(AutomationService.prototype), {
         jobRepo: db.getRepository(AutomationJob),
