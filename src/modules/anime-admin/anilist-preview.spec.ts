@@ -30,84 +30,90 @@ const mal = jest.mocked(fetchMalScoreById);
 (process.env.SHIORI_REVIEW_PG_TEST === '1' ? it : it.skip)(
   'executes both previews in a PostgreSQL read-only transaction',
   async () => {
-    const db = new DataSource({
-      type: 'postgres',
-      url: 'postgres://postgres@127.0.0.1:55374/shiori_review_test',
-      entities: [
-        new EntitySchema({
-          name: 'PreviewAnime',
-          tableName: 'preview_anime',
-          columns: {
-            id: { type: String, primary: true },
-            title: { type: String },
-            slug: { type: String },
-            anilistId: { type: Number },
-            malId: { type: Number },
-          },
-        }),
-        new EntitySchema({
-          name: 'PreviewGenre',
-          tableName: 'preview_genre',
-          columns: {
-            slug: { type: String, primary: true },
-            nameFa: { type: String },
-            nameEn: { type: String },
-          },
-        }),
-        new EntitySchema({
-          name: 'PreviewStudio',
-          tableName: 'preview_studio',
-          columns: {
-            slug: { type: String, primary: true },
-            name: { type: String },
-          },
-        }),
-      ],
-    });
-    await db.initialize();
-    const runner = db.createQueryRunner();
-    try {
-      await runner.connect();
-      // Session-local views only. No real tables, migrations or catalog inserts.
-      await runner.query(
-        `CREATE TEMP VIEW preview_anime AS SELECT 'local' AS id, 'Custom' AS title, 'my-slug' AS slug, 209872 AS "anilistId", 63801 AS "malId"`,
-      );
-      await runner.query(
-        `CREATE TEMP VIEW preview_genre AS SELECT 'action' AS slug, 'اکشن' AS "nameFa", 'Action' AS "nameEn"`,
-      );
-      await runner.query(
-        `CREATE TEMP VIEW preview_studio AS SELECT 'mappa' AS slug, 'MAPPA' AS name`,
-      );
-      await runner.startTransaction();
-      await runner.query('SET TRANSACTION READ ONLY');
-      const catalog = {
-        anime: runner.manager.getRepository<Anime>('PreviewAnime'),
-        genres: runner.manager.getRepository<AnimeGenre>('PreviewGenre'),
-        studios: runner.manager.getRepository<AnimeStudio>('PreviewStudio'),
-      };
-      graph.mockResolvedValue(
-        data({ ...fixture, status: 'FINISHED', nextAiringEpisode: null }),
-      );
-      mal.mockResolvedValue(null);
-      const result = await previewAniListAnime(209872, catalog);
-      expect(
-        await previewAniListAnime('https://anilist.co/anime/209872/', catalog),
-      ).toEqual(result);
-      expect(result.fields).toMatchObject({
-        slug: 'my-slug',
-        studio_slugs: ['mappa'],
-        genre_slugs: ['action'],
+    const { withIsolatedPostgres } = await import('../../../scripts/test-automation-pg');
+    await withIsolatedPostgres(async ({ options }) => {
+      if (options.type !== 'postgres' || options.host !== '127.0.0.1') throw Error('Expected isolated database');
+      const { host, port, username, password, database } = options;
+      const db = new DataSource({
+        type: 'postgres',
+        host, port, username, password, database,
+        entities: [
+          new EntitySchema({
+            name: 'PreviewAnime',
+            tableName: 'preview_anime',
+            columns: {
+              id: { type: String, primary: true },
+              title: { type: String },
+              slug: { type: String },
+              anilistId: { type: Number },
+              malId: { type: Number },
+            },
+          }),
+          new EntitySchema({
+            name: 'PreviewGenre',
+            tableName: 'preview_genre',
+            columns: {
+              slug: { type: String, primary: true },
+              nameFa: { type: String },
+              nameEn: { type: String },
+            },
+          }),
+          new EntitySchema({
+            name: 'PreviewStudio',
+            tableName: 'preview_studio',
+            columns: {
+              slug: { type: String, primary: true },
+              name: { type: String },
+            },
+          }),
+        ],
       });
-      expect(result.genres.unmatched).toEqual(['Comedy', 'Romance']);
-      expect(result.existing).toEqual([
-        { id: 'local', title: 'Custom', slug: 'my-slug' },
-      ]);
-    } finally {
-      if (runner.isTransactionActive) await runner.rollbackTransaction();
-      await runner.release();
-      await db.destroy();
-    }
+      await db.initialize();
+      const runner = db.createQueryRunner();
+      try {
+        await runner.connect();
+        // Session-local views only. No real tables, migrations or catalog inserts.
+        await runner.query(
+          `CREATE TEMP VIEW preview_anime AS SELECT 'local' AS id, 'Custom' AS title, 'my-slug' AS slug, 209872 AS "anilistId", 63801 AS "malId"`,
+        );
+        await runner.query(
+          `CREATE TEMP VIEW preview_genre AS SELECT 'action' AS slug, 'اکشن' AS "nameFa", 'Action' AS "nameEn"`,
+        );
+        await runner.query(
+          `CREATE TEMP VIEW preview_studio AS SELECT 'mappa' AS slug, 'MAPPA' AS name`,
+        );
+        await runner.startTransaction();
+        await runner.query('SET TRANSACTION READ ONLY');
+        const catalog = {
+          anime: runner.manager.getRepository<Anime>('PreviewAnime'),
+          genres: runner.manager.getRepository<AnimeGenre>('PreviewGenre'),
+          studios: runner.manager.getRepository<AnimeStudio>('PreviewStudio'),
+        };
+        graph.mockResolvedValue(
+          data({ ...fixture, status: 'FINISHED', nextAiringEpisode: null }),
+        );
+        mal.mockResolvedValue(null);
+        const result = await previewAniListAnime(209872, catalog);
+        expect(
+          await previewAniListAnime('https://anilist.co/anime/209872/', catalog),
+        ).toEqual(result);
+        expect(result.fields).toMatchObject({
+          slug: 'my-slug',
+          studio_slugs: ['mappa'],
+          genre_slugs: ['action'],
+        });
+        expect(result.genres.unmatched).toEqual(['Comedy', 'Romance']);
+        expect(result.existing).toEqual([
+          { id: 'local', title: 'Custom', slug: 'my-slug' },
+        ]);
+      } finally {
+        if (runner.isTransactionActive) await runner.rollbackTransaction();
+        await runner.release();
+        await db.destroy();
+      }
+    });
   },
+  60000,
 );
 const fixture = {
   id: 209872,
