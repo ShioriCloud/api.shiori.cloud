@@ -1,0 +1,93 @@
+import { processing } from './processing';
+const rule = {
+  source: 'direct',
+  title: 'Example',
+  from: 13,
+  to: 24,
+  first: 1,
+  part: 2,
+  season: 0,
+};
+const plan = {
+  mode: 'direct',
+  group: 'ToonsHub',
+  waitMinutes: 60,
+  rules: [rule],
+};
+const preset = {
+  VersionMajor: 72,
+  VersionMinor: 0,
+  VersionMicro: 0,
+  PresetList: [
+    { PresetName: 'Example', VideoEncoder: 'x264', FileFormat: 'av_mkv' },
+  ],
+};
+test('round trip all modes and separate numbering', () => {
+  for (const mode of ['direct', 'encode', 'hybrid']) {
+    const body = {
+      ...plan,
+      mode,
+      preset,
+      rules: [rule, { ...rule, source: 'encode' }],
+    };
+    expect(processing(body)).toEqual(body);
+  }
+});
+test('reject unsafe or ambiguous profiles', () => {
+  for (const patch of [
+    { mode: 'bad' },
+    { mode: 'encode' },
+    { rules: [rule, rule] },
+    { waitMinutes: -1 },
+    { preset: {} },
+    {
+      preset: {
+        ...preset,
+        PresetList: [
+          { ...preset.PresetList[0], VideoOptionExtra: 'stats=path' },
+        ],
+      },
+    },
+  ])
+    expect(() => processing({ ...plan, ...patch })).toThrow();
+});
+
+import { AutomationService } from './automation.service';
+test('profile save and worker DTO preserve numbering, preset and existing fields', async () => {
+  const service = Object.create(AutomationService.prototype);
+  service.requireAnime = async () => ({});
+  service.ensureProfile = async () => ({ extra: { search_season: 2 } });
+  service.profileRepo = { save: async (v: unknown) => v };
+  const config = { ...plan, mode: 'hybrid', preset };
+  const dto = await service.upsertSourceProfile('x', {
+    extra: { processing: config },
+  });
+  expect(dto.extra).toEqual({ search_season: 2, processing: config });
+  expect(dto.custom_encoding_enabled).toBe(true);
+  expect(dto.handbrake_preset).toBe('Example');
+  await expect(
+    service.upsertSourceProfile('x', {
+      preferred_groups: ['ToonsHub'],
+      extra: { processing: config },
+    }),
+  ).rejects.toThrow();
+});
+test('encoding lease renewal only for owner in the same mode', async () => {
+  const s = Object.create(AutomationService.prototype);
+  const job = {
+    id: 'a',
+    idempotencyKey: 'test:a',
+    state: 'ENCODING',
+    claimedBy: 'w',
+  };
+  const update = jest.fn().mockResolvedValue({ affected: 1 });
+  s.jobRepo = { findOne: async () => job, update };
+  const body = { test_mode: true, progress: { encoding_heartbeat: 'w' } };
+  await s.workerProgress('a', body);
+  await expect(
+    s.workerProgress('a', { ...body, test_mode: false }),
+  ).rejects.toThrow();
+  job.claimedBy = 'other';
+  await expect(s.workerProgress('a', body)).rejects.toThrow();
+  expect(update).toHaveBeenCalledTimes(1);
+});

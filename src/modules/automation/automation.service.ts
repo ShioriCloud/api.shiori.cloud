@@ -1,3 +1,4 @@
+import { processing } from './processing';
 import { subtitleArchive } from './subtitle-archive';
 import { randomUUID } from 'node:crypto';
 import {
@@ -577,6 +578,18 @@ export class AutomationService {
     }
     if (body.extra && typeof body.extra === 'object') {
       Object.assign(extra, body.extra as Record<string, unknown>);
+    }
+    if ('processing' in extra) {
+      try {
+        const plan = processing(extra.processing);
+        if (plan.mode === 'hybrid' && [...(profile.preferredGroups ?? []), ...(profile.fallbackGroups ?? []), 'ASW', 'Judas'].some(g => g.toLowerCase() === plan.group.toLowerCase()))
+          throw new Error('گروه انکد باید از گروه‌های مستقیم جدا باشد.');
+        extra.processing = plan;
+        profile.customEncodingEnabled = plan.mode !== 'direct';
+        profile.handbrakePreset = plan.preset?.PresetList[0].PresetName ?? null;
+      } catch (error) {
+        throw new BadRequestException((error as Error).message);
+      }
     }
     // New object so TypeORM always persists jsonb changes
     profile.extra = { ...extra };
@@ -2161,6 +2174,20 @@ export class AutomationService {
     }
     if (isTest(job) !== (body.test_mode === true))
       throw new BadRequestException('Worker mode mismatch');
+    const owner = body.progress?.encoding_heartbeat;
+    if (owner !== undefined) {
+      if (typeof owner !== 'string' || !owner || job.state !== 'ENCODING' ||
+          job.claimedBy !== owner || body.state)
+        throw new BadRequestException('Encoding claim no longer valid');
+      const now = new Date();
+      const renewed = await this.jobRepo.update(
+        { id, state: 'ENCODING', claimedBy: owner },
+        { claimedAt: now, updatedAt: now },
+      );
+      if (!renewed.affected)
+        throw new BadRequestException('Encoding claim no longer valid');
+      return { ok: true as const, job: this.toJobDto(job) };
+    }
     // A replay can race an admin retry. Never write a second LINKED
     // transition over the result of a render that has already started.
     if (job.state === 'LINKED' && body.state === 'LINKED' && job.downloadLink) {
