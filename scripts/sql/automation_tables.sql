@@ -92,6 +92,9 @@ CREATE TABLE IF NOT EXISTS automation_jobs (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Also upgrades existing installations. Apply before enabling lease-aware workers.
+ALTER TABLE automation_jobs ADD COLUMN IF NOT EXISTS claim_id uuid;
+
 CREATE INDEX IF NOT EXISTS idx_automation_jobs_anime_ep_state
   ON automation_jobs (anime_id, episode_number, state);
 CREATE INDEX IF NOT EXISTS idx_automation_jobs_state_updated

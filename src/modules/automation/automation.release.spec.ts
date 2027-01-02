@@ -2,10 +2,15 @@ import { AutomationService } from './automation.service';
 import { ChannelDraftsService } from '../bot/channel-drafts.service';
 import { AnimeAdminService } from '../anime-admin/anime-admin.service';
 
+const lease = { worker_id: 'old', claim_id: 'fixture' };
+
 function setup(state = 'ARCHIVING') {
   const job = {
     id: 'job',
     state,
+    claimedBy: lease.worker_id,
+    claimId: lease.claim_id,
+    claimedAt: new Date(),
     animeId: 'anime',
     episodeNumber: 12,
     draftId: null,
@@ -21,13 +26,20 @@ function setup(state = 'ARCHIVING') {
   const service: AutomationService = Object.assign(
     Object.create(AutomationService.prototype),
     {
+      scoped: (): AutomationService => service,
       jobRepo: {
-        manager: { transaction: (run: () => unknown) => run() },
+        manager: {
+          transaction: (run: (manager: object) => unknown) =>
+            run({ getRepository: () => ({ findOne: () => ({ ...job }) }) }),
+        },
+        update: (_: unknown, patch: object) => {
+          Object.assign(job, patch);
+          return { affected: 1 };
+        },
         findOne: async () => ({ ...job }),
         save: async (j: object) => Object.assign(job, j),
       },
       eventRepo: { create: (event: object) => event, save: jest.fn() },
-      scoped: () => service,
       queueLiveStatus: async (j: object) => j,
       logger: { warn: jest.fn() },
       channelDrafts: previews,
@@ -49,6 +61,7 @@ describe('automation release recovery', () => {
         poster: { media_id: 'photo' },
       });
       await service.workerProgress(job.id, {
+        ...lease,
         state: 'LINKED',
         download_link: link,
         archive_file_key: '123',
@@ -212,6 +225,7 @@ describe('isolated test pipeline', () => {
       renderer.createFromEpisode.bind(renderer),
     );
     const result = await service.workerProgress(job.id, {
+      ...lease,
       test_mode: true,
       state: 'LINKED',
       download_link: 'https://t.me/TestBot?start=test',
@@ -236,12 +250,14 @@ describe('isolated test pipeline', () => {
     };
     await expect(
       service.workerProgress(job.id, {
+        ...lease,
         test_mode: true,
         progress: { test_poster: poster },
       }),
     ).rejects.toThrow('server managed');
     previews.createFromEpisode.mockResolvedValue({ preview: 'E01', poster });
     const result = await service.workerProgress(job.id, {
+      ...lease,
       test_mode: true,
       state: 'LINKED',
       download_link: 'https://t.me/TestBot?start=test',
@@ -261,6 +277,7 @@ describe('isolated test pipeline', () => {
       .mockResolvedValueOnce({ reason: 'no_channel_template' })
       .mockResolvedValueOnce({ preview: 'caption' });
     await service.workerProgress(job.id, {
+      ...lease,
       test_mode: true,
       state: 'LINKED',
       download_link: 'link',
@@ -300,7 +317,7 @@ it('isolates a test subtitle even when re-submitted through normal intake', asyn
     manager: {
       transaction: (run: (manager: object) => unknown) =>
         run({
-          getRepository: () => ({ find: jobRepo.find, save: async () => [] }),
+          getRepository: () => ({ find: jobRepo.find, findOne: jobRepo.findOne, save: async () => [] }),
         }),
     },
     create: (data: object) => ({ id: 'test-job', ...data }),
@@ -366,6 +383,7 @@ describe('scheduled release search', () => {
     const { service, job } = setup('SEARCHING');
     Object.assign(job, { idempotencyKey: 'test:episode', claimedBy: 'old' });
     await service.workerProgress(job.id, {
+      ...lease,
       state: 'WAITING_FOR_RELEASE',
       progress,
       test_mode: true,
@@ -402,7 +420,7 @@ describe('scheduled release search', () => {
   it('rejects a missing deadline', async () => {
     const { service, job } = setup('SEARCHING');
     await expect(
-      service.workerProgress(job.id, { state: 'WAITING_FOR_RELEASE' }),
+      service.workerProgress(job.id, { ...lease, state: 'WAITING_FOR_RELEASE' }),
     ).rejects.toThrow('Invalid release schedule');
   });
 });

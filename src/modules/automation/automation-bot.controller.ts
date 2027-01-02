@@ -1,7 +1,9 @@
 import {
   Body,
+  BadRequestException,
   Controller,
   Get,
+  Header,
   Param,
   Post,
   Query,
@@ -10,7 +12,7 @@ import {
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { BotAuthGuard } from '../bot/bot-auth.guard';
 import { AutomationService } from './automation.service';
-import type { AutomationJobState } from '../../entities/automation-job.entity';
+import type { WorkerProgress } from './automation.service';
 
 @ApiTags('Automation Bot/Worker')
 @Controller('bot/automation')
@@ -35,13 +37,17 @@ export class AutomationBotController {
   }
 
   @Get('jobs/claim')
+  @Header('Cache-Control', 'no-store')
   @ApiOperation({ summary: 'Windows worker claims runnable jobs' })
   claim(
     @Query('workerId') workerId?: string,
     @Query('worker_id') workerIdSnake?: string,
     @Query('limit') limit?: string,
     @Query('test_mode') testMode?: string,
+    @Query('lease_version') version?: string,
   ) {
+    if (version !== '1' || !(workerId ?? workerIdSnake)?.trim())
+      throw new BadRequestException('Lease-aware worker required');
     return this.automation.claimJobs(
       String(workerId ?? workerIdSnake ?? 'softsub-worker'),
       limit ? Number(limit) : undefined,
@@ -58,11 +64,13 @@ export class AutomationBotController {
     @Body()
     body: {
       workerId: string;
+      lease_version: string;
       test_mode: boolean;
       anime_id: string;
       episode_number: number;
     },
   ) {
+    if (body?.lease_version !== '1') throw new BadRequestException('Lease-aware worker required');
     return this.automation.claimJobs(body?.workerId, 1, body?.test_mode, {
       id,
       animeId: body?.anime_id,
@@ -131,29 +139,28 @@ export class AutomationBotController {
     return this.automation.ackLiveStatus(id, body ?? {});
   }
 
+  @Post('jobs/:id/recover-linked')
+  recoverLinked(
+    @Param('id') id: string,
+    @Body() body: WorkerProgress,
+  ) {
+    return this.automation.recoverLinked(id, body ?? {});
+  }
+
+  @Post('jobs/:id/heartbeat')
+  heartbeat(
+    @Param('id') id: string,
+    @Body() body: Parameters<AutomationService['heartbeat']>[1],
+  ) {
+    return this.automation.heartbeat(id, body ?? {});
+  }
+
   @Post('jobs/:id/progress')
   @ApiOperation({ summary: 'Worker progress / state update' })
   progress(
     @Param('id') id: string,
     @Body()
-    body: {
-      state?: AutomationJobState;
-      message?: string;
-      progress?: Record<string, unknown>;
-      error_message?: string;
-      error_code?: string;
-      selected_release_name?: string;
-      selected_magnet?: string;
-      torrent_hash?: string;
-      download_path?: string;
-      output_path?: string;
-      output_file_name?: string;
-      archive_file_key?: string;
-      download_link?: string;
-      release_candidates?: unknown[];
-      create_draft?: boolean;
-      test_mode?: boolean;
-    },
+    body: WorkerProgress,
   ) {
     return this.automation.workerProgress(id, body ?? {});
   }

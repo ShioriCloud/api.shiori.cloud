@@ -78,16 +78,18 @@ test('encoding lease renewal only for owner in the same mode', async () => {
     id: 'a',
     idempotencyKey: 'test:a',
     state: 'ENCODING',
-    claimedBy: 'w',
+    claimedBy: 'w', claimedAt: new Date(), claimId: 'generation',
   };
-  const update = jest.fn().mockResolvedValue({ affected: 1 });
-  s.jobRepo = { findOne: async () => job, update };
-  const body = { test_mode: true, progress: { encoding_heartbeat: 'w' } };
-  await s.workerProgress('a', body);
-  await expect(
-    s.workerProgress('a', { ...body, test_mode: false }),
-  ).rejects.toThrow();
+  const save = jest.fn();
+  s.scoped = () => s;
+  s.jobRepo = {
+    manager: { transaction: (run: (manager: object) => unknown) => run({}) },
+    findOne: async () => job, save,
+  };
+  const body = { test_mode: true, worker_id: 'w', claim_id: 'generation' };
+  await s.heartbeat('a', body);
+  await expect(s.heartbeat('a', { ...body, test_mode: false })).rejects.toThrow();
   job.claimedBy = 'other';
-  await expect(s.workerProgress('a', body)).rejects.toThrow();
-  expect(update).toHaveBeenCalledTimes(1);
+  await expect(s.heartbeat('a', body)).rejects.toThrow();
+  expect(save).toHaveBeenCalledTimes(1);
 });

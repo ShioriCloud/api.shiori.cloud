@@ -1,15 +1,17 @@
 import { processing } from './processing';
 import { subtitleArchive } from './subtitle-archive';
 import { randomUUID } from 'node:crypto';
+import { isUUID } from 'class-validator';
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Like, Not, Raw, Repository } from 'typeorm';
+import { In, IsNull, Like, Not, Raw, Repository } from 'typeorm';
 import {
   Anime,
   AnimeAutomationConfig,
@@ -100,6 +102,26 @@ const STAGE_PCT: Record<string, number> = {
   NEEDS_REVIEW: 0,
   FAILED: 0,
   CANCELLED: 0,
+};
+
+const CLAIM_TTL_MS = 30 * 60 * 1000;
+type WorkerLease = { worker_id?: string; claim_id?: string; test_mode?: boolean };
+export type WorkerProgress = WorkerLease & {
+  state?: AutomationJobState;
+  message?: string;
+  progress?: Record<string, unknown>;
+  error_message?: string;
+  error_code?: string;
+  selected_release_name?: string;
+  selected_magnet?: string;
+  torrent_hash?: string;
+  download_path?: string;
+  output_path?: string;
+  output_file_name?: string;
+  archive_file_key?: string;
+  download_link?: string;
+  release_candidates?: unknown[];
+  create_draft?: boolean;
 };
 
 function isTest(job: AutomationJob) {
@@ -829,6 +851,7 @@ export class AutomationService {
       patch?: Partial<AutomationJob>;
       /** Skip admin Telegram notify (e.g. intake already messaged admins). */
       skipAdminNotify?: boolean;
+      deferLinkedEvent?: boolean;
     } = {},
   ) {
     const job = await this.jobRepo.findOne({ where: { id } });
@@ -876,10 +899,29 @@ export class AutomationService {
       job.claimedAt = null;
       job.claimedBy = null;
     }
+    if (!WORKER_CLAIMABLE_STATES.includes(toState) || toState === 'WAITING_FOR_RELEASE') {
+      job.claimId = null;
+    }
     job.state = toState;
     if (opts.patch) Object.assign(job, opts.patch);
     job.updatedAt = new Date();
-    const saved = await this.jobRepo.save(job);
+    // Persist the receipt before the event and rendering. Concurrent reports
+    // must not overwrite a receipt or a preview that already won the race.
+    let saved: AutomationJob;
+    if (toState === 'LINKED') {
+      if (from === 'LINKED') throw new BadRequestException('Archive receipt already stored');
+      const write = await this.jobRepo.update(
+        { id, state: from },
+        // TypeORM's deep update type cannot represent opaque JSON columns.
+        { ...opts.patch, state: toState, claimId: null, updatedAt: job.updatedAt } as Parameters<Repository<AutomationJob>['update']>[1],
+      );
+      if (!write.affected) throw new BadRequestException('Archive state changed');
+      // The caller records the event after the receipt transaction commits.
+      if (opts.deferLinkedEvent) return this.toJobDto(job);
+      saved = job;
+    } else {
+      saved = await this.jobRepo.save(job);
+    }
     await this.eventRepo.save(
       this.eventRepo.create({
         jobId: job.id,
@@ -890,6 +932,7 @@ export class AutomationService {
       }),
     );
     const skipLive =
+      toState === 'LINKED' ||
       Boolean(job.progress?.publication) ||
       opts.skipAdminNotify ||
       (from === 'WAITING_FOR_RELEASE' && toState === 'SEARCHING') ||
@@ -934,10 +977,10 @@ export class AutomationService {
   async retryJob(id: string) {
     const job = await this.jobRepo.findOne({ where: { id } });
     if (!job) throw new NotFoundException('Job not found');
-    if (job.progress?.publication)
-      throw new BadRequestException('Use review actions');
-    if (job.state === 'LINKED' && job.downloadLink?.trim()) {
-      return this.queueLinkedDraft(job, job.downloadLink);
+    if(job.progress?.publication)throw new BadRequestException('Use review actions');
+    if (job.state === 'LINKED') return this.finishLinked(isTest(job), id);
+    if (job.errorCode === 'archive_receipt_invalid') {
+      throw new BadRequestException('Verify archive receipt before retrying');
     }
     // Recover older jobs left awaiting approval without a usable draft.
     if (job.state === 'AWAITING_APPROVAL' && !job.draftId && job.downloadLink) {
@@ -974,6 +1017,7 @@ export class AutomationService {
     job.errorCode = null;
     job.claimedAt = null;
     job.claimedBy = null;
+    job.claimId = null;
 
     if (job.state === 'WAITING_FOR_SUBTITLE' && job.downloadPath) {
       await this.jobRepo.save(job);
@@ -1176,9 +1220,18 @@ export class AutomationService {
     });
     if (existing) {
       if (testMode || existing.extractedMeta?.test_mode === true) {
-        throw new BadRequestException(
-          'Duplicate test submission. Use a new Telegram post.',
-        );
+        // A crash after commit can lose the response. Acknowledge only the
+        // original queued test delivery, never a new test or a mode change.
+        const intakeId = (body.extracted_meta ?? body.extractedMeta)?.intake_id;
+        if (testMode && existing.extractedMeta?.test_mode === true &&
+            typeof intakeId === 'string' && isUUID(intakeId) &&
+            existing.extractedMeta.intake_id === intakeId &&
+            existing.telegramFileId === (body.telegram_file_id ?? body.telegramFileId) &&
+            existing.originalFileName === fileName) {
+          return { ok: true as const, duplicate: true as const,
+            submission: this.toSubmissionDto(existing), job: null };
+        }
+        throw new BadRequestException('Duplicate test submission. Use a new Telegram post.');
       }
       if (existing.status === 'archived') {
         return {
@@ -1189,32 +1242,26 @@ export class AutomationService {
           reason: 'archived',
         };
       }
-      // A redelivered Telegram update must not reset a live or published job.
-      if (existing.animeId && existing.episodeNumber) {
-        const paired = await this.findPairedJob(existing);
-        if (paired) {
-          return {
-            ok: true as const,
-            duplicate: true as const,
-            submission: this.toSubmissionDto(existing),
-            job: this.toJobDto(paired),
-          };
-        }
-      }
-      // Telegram can replay a post after a lost response. Only explicit
-      // retry or a new submission may initiate another run.
+      // Delivery is not a retry command. Only follow the original association,
+      // never a different job that happens to share the same episode.
+      const pairedId = existing.matchNote?.match(/^paired:([^;]+)/)?.[1];
       const job = await this.jobRepo.findOne({
-        where: { subtitleSubmissionId: existing.id },
+        where: {
+          idempotencyKey: Not(Like('test:%')),
+          ...(pairedId && isUUID(pairedId) && existing.animeId && existing.episodeNumber
+            ? { id: pairedId, animeId: existing.animeId, episodeNumber: existing.episodeNumber }
+            : { subtitleSubmissionId: existing.id }),
+        },
         order: { createdAt: 'DESC' },
       });
       return {
         ok: true as const,
         duplicate: true as const,
         submission: this.toSubmissionDto(existing),
-        job: job && !isTest(job) ? this.toJobDto(job) : null,
-        ...(existing.animeId && existing.episodeNumber
-          ? {}
-          : { needs_review: true, reason: 'anime_or_episode_unresolved' }),
+        job: job ? this.toJobDto(job) : null,
+        ...(!existing.animeId || !existing.episodeNumber
+          ? { needs_review: true as const, reason: 'anime_or_episode_unresolved' }
+          : {}),
       };
     }
 
@@ -1510,17 +1557,18 @@ export class AutomationService {
         ep: sub.episodeNumber,
       })
       .andWhere('s.telegram_chat_id = :chat', { chat: sub.telegramChatId })
-      .andWhere("(j.idempotency_key LIKE 'test:%') = :test", {
-        test: sub.extractedMeta?.test_mode === true,
-      })
-      .andWhere("j.state NOT IN ('CANCELLED', 'FAILED')")
+      .andWhere("(j.idempotency_key LIKE 'test:%') = :test", { test: sub.extractedMeta?.test_mode === true })
+      // A new message can carry the same production file. A matching name
+      // or sibling extension alone must never block a corrected revision.
       .andWhere(
-        `(s.id = :id OR LOWER(s.original_file_name) = LOWER(:other)
+        `((j.state NOT IN ('CANCELLED', 'FAILED') AND (
+            s.id = :id OR LOWER(s.original_file_name) = LOWER(:other)
+            OR (:test AND j.state = 'ELIGIBLE' AND LOWER(s.original_file_name) = LOWER(:sameName))
+          ))
           OR (LOWER(s.original_file_name) = LOWER(:sameName) AND (
             s.telegram_file_id = :fileId
             OR s.extracted_meta->>'file_unique_id' = :uniqueId
-            OR (:test AND j.state = 'ELIGIBLE')
-          )))`,
+          ) AND (NOT :test OR j.state NOT IN ('CANCELLED', 'FAILED'))))`,
         {
           id: sub.id,
           other,
@@ -1881,6 +1929,7 @@ export class AutomationService {
         target.subtitleSubmissionId = submissionId;
         target.claimedAt = null;
         target.claimedBy = null;
+        target.claimId = null;
         target.errorMessage = null;
         target.errorCode = null;
         // Keep WAITING_FOR_SUBTITLE so worker reclaims and retries mux with new file_id
@@ -2040,58 +2089,57 @@ export class AutomationService {
         throw new BadRequestException('Invalid single test claim');
     }
     const limit = target ? 1 : Math.min(10, Math.max(1, Number(limitRaw) || 3));
-    const worker = String(workerId || 'worker').slice(0, 120);
+    const worker = String(workerId || '').trim();
+    if (!worker || worker.length > 120) throw new BadRequestException('Invalid worker ID');
     if (!testMode) {
       this.lastWorkerSeenAt = new Date().toISOString();
       this.lastWorkerId = worker;
     }
-    const staleBefore = new Date(Date.now() - 30 * 60 * 1000);
+    const started = new Date();
+    const staleBefore = new Date(started.getTime() - CLAIM_TTL_MS);
+
+    // Repair one interrupted receipt per poll, even when the runnable queue
+    // is empty. Never return LINKED to the worker or re-enter the upload path.
+    try {
+      if (!target) await this.finishLinked(testMode);
+    } catch (error) {
+      this.logger.warn(`LINKED recovery deferred: ${error instanceof Error ? error.name : 'error'}`);
+    }
 
     // Apply the schedule before LIMIT so sleeping jobs cannot starve the queue.
     const idempotencyKey = testMode ? Like('test:%') : Not(Like('test:%'));
-    const claimed = await this.jobRepo.manager.transaction(async (manager) => {
-      const repo = manager.getRepository(AutomationJob);
-      // The owner polls again to resume multi-step work. Other owners must
-      // wait for expiry. Filter before LIMIT so busy jobs cannot starve the queue.
-      const claimedAt = Raw(
-        (alias) =>
-          `(${alias} IS NULL OR ${alias} < :staleBefore OR "claimed_by" IS NULL OR "claimed_by" = :worker)`,
-        { staleBefore, worker },
-      );
-      const candidates = await repo.find({
+    // Keep affinity for local files. Even the same worker must finish its
+    // previous step before acquiring a new generation of the lease.
+    const claimedAt = Raw(
+      alias => `(${alias} IS NULL OR "claimed_by" IS NULL OR ${alias} < :staleBefore
+        OR ("claimed_by" = :worker AND "claim_id" IS NULL AND ${alias} < :started))`,
+      { staleBefore, worker, started },
+    );
+    const claimed = await this.jobRepo.manager.transaction(async manager => {
+      const repo = manager.getRepository(this.jobRepo.target);
+      const jobs = await repo.find({
         where: [
+          { ...target, state: In(WORKER_CLAIMABLE_STATES.filter(s => s !== 'WAITING_FOR_RELEASE')), idempotencyKey, claimedAt },
           {
-            ...target,
-            claimedAt,
-            state: In(
-              WORKER_CLAIMABLE_STATES.filter(
-                (s) => s !== 'WAITING_FOR_RELEASE',
-              ),
-            ),
-            idempotencyKey,
-          },
-          {
-            ...target,
-            state: 'WAITING_FOR_RELEASE',
-            claimedAt,
-            idempotencyKey,
-            progress: Raw(
-              (alias) =>
-                `COALESCE((${alias} ->> 'nyaa_next_at')::bigint, 0) <= :due`,
-              { due: Date.now() },
-            ),
+            ...target, state: 'WAITING_FOR_RELEASE', idempotencyKey, claimedAt,
+            progress: Raw(alias => `COALESCE((${alias} ->> 'nyaa_next_at')::bigint, 0) <= :due`, { due: started.getTime() }),
           },
         ],
         order: { updatedAt: 'ASC', id: 'ASC' },
         take: limit,
         lock: { mode: 'pessimistic_write', onLocked: 'skip_locked' },
+        // PostgreSQL cannot lock the nullable side of a LEFT JOIN.
+        relationLoadStrategy: 'query',
+        relations: { anime: true },
       });
-      for (const job of candidates) {
-        job.claimedAt = new Date();
-        job.claimedBy = worker;
-        job.updatedAt = new Date();
+      if (!jobs.length) return jobs;
+      const now = new Date();
+      for (const job of jobs) {
+        const lease = { claimedBy: worker, claimedAt: now, updatedAt: now, claimId: randomUUID() };
+        await repo.update({ id: job.id }, lease);
+        Object.assign(job, lease);
       }
-      return repo.save(candidates);
+      return jobs;
     });
 
     const profiles = new Map<string, AnimeSourceProfile>();
@@ -2119,6 +2167,7 @@ export class AutomationService {
           : null;
         return {
           ...this.toJobDto(j, j.anime),
+          claim_id: j.claimId,
           source_profile: profiles.get(j.animeId)
             ? this.toProfileDto(profiles.get(j.animeId)!)
             : null,
@@ -2137,70 +2186,71 @@ export class AutomationService {
     };
   }
 
-  async workerProgress(
-    id: string,
-    body: {
-      state?: AutomationJobState;
-      message?: string;
-      progress?: Record<string, unknown>;
-      error_message?: string;
-      error_code?: string;
-      selected_release_name?: string;
-      selected_magnet?: string;
-      torrent_hash?: string;
-      download_path?: string;
-      output_path?: string;
-      output_file_name?: string;
-      archive_file_key?: string;
-      download_link?: string;
-      release_candidates?: unknown[];
-      create_draft?: boolean;
-      test_mode?: boolean;
-    },
-  ) {
-    const job = await this.jobRepo.findOne({ where: { id } });
+  private async lockedLease(id: string, body: WorkerLease) {
+    const job = await this.jobRepo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
     if (!job) throw new NotFoundException('Job not found');
+    if (isTest(job) !== (body.test_mode === true)) throw new BadRequestException('Worker mode mismatch');
+    if (!job.claimId || job.claimId !== body.claim_id || !job.claimedBy || job.claimedBy !== body.worker_id ||
+        !job.claimedAt || job.claimedAt.getTime() + CLAIM_TTL_MS <= Date.now() ||
+        !WORKER_CLAIMABLE_STATES.includes(job.state) || job.progress?.publication) {
+      throw new ConflictException('Worker lease lost');
+    }
+    return job;
+  }
 
-    if (
-      job.progress?.publication ||
-      (body.progress && 'publication' in Object(body.progress))
-    )
+  // Resume only the receipt already committed by a valid lease. A recovery
+  // request must never supply a new link, select a job or change ownership.
+  async recoverLinked(id: string, body: WorkerProgress) {
+    if (body.state !== 'LINKED' || typeof body.test_mode !== 'boolean' ||
+        !body.archive_file_key || !body.download_link)
+      throw new BadRequestException('Stored receipt required');
+    const job = await this.finishLinked(body.test_mode, id, body);
+    return { ok: true, job };
+  }
+
+  async heartbeat(id: string, body: WorkerLease & { release?: boolean }) {
+    return this.jobRepo.manager.transaction(async manager => {
+      const service = this.scoped(manager);
+      const job = await service.lockedLease(id, body);
+      job.claimedAt = new Date();
+      if (body.release === true) job.claimId = null;
+      await service.jobRepo.save(job);
+      return { ok: true, released: body.release === true };
+    });
+  }
+
+  async workerProgress(id: string, body: WorkerProgress) {
+    const { result, from } = await this.jobRepo.manager.transaction(async manager => {
+      const service = this.scoped(manager);
+      const job = await service.lockedLease(id, body);
+      const from = job.state;
+      return { result: await service.applyProgress(job, body), from };
+    });
+    if (body.state !== 'LINKED') {
+      return {
+        ...result,
+        lease_active: WORKER_CLAIMABLE_STATES.includes(result.job.state) &&
+          result.job.state !== 'WAITING_FOR_RELEASE',
+      };
+    }
+    await this.eventRepo.save(this.eventRepo.create({
+      jobId: id, fromState: from, toState: 'LINKED', message: body.message ?? 'state → LINKED', meta: {},
+    }));
+    return { ok: true as const, lease_active: false, job: await this.finishLinked(body.test_mode === true, id) };
+  }
+
+  private async applyProgress(
+    job: AutomationJob,
+    body: WorkerProgress,
+  ) {
+    const id = job.id;
+    if (body.progress && 'publication' in Object(body.progress))
       throw new BadRequestException('Publication is server managed');
-    if (body.state === 'TEST_COMPLETED' || job.state === 'TEST_COMPLETED') {
+    if (body.state === 'TEST_COMPLETED') {
       throw new BadRequestException('Test completion is server managed');
     }
     if (isTest(job) && body.state === 'LINKED' && !body.download_link?.trim()) {
       throw new BadRequestException('Test preview requires an archive link');
-    }
-    if (isTest(job) !== (body.test_mode === true))
-      throw new BadRequestException('Worker mode mismatch');
-    const owner = body.progress?.encoding_heartbeat;
-    if (owner !== undefined) {
-      if (typeof owner !== 'string' || !owner || job.state !== 'ENCODING' ||
-          job.claimedBy !== owner || body.state)
-        throw new BadRequestException('Encoding claim no longer valid');
-      const now = new Date();
-      const renewed = await this.jobRepo.update(
-        { id, state: 'ENCODING', claimedBy: owner },
-        { claimedAt: now, updatedAt: now },
-      );
-      if (!renewed.affected)
-        throw new BadRequestException('Encoding claim no longer valid');
-      return { ok: true as const, job: this.toJobDto(job) };
-    }
-    // A replay can race an admin retry. Never write a second LINKED
-    // transition over the result of a render that has already started.
-    if (job.state === 'LINKED' && body.state === 'LINKED' && job.downloadLink) {
-      if (
-        body.download_link !== job.downloadLink ||
-        (body.archive_file_key != null &&
-          body.archive_file_key !== job.archiveFileKey)
-      )
-        throw new BadRequestException('Archive receipt mismatch');
-      return {
-        ok: true as const,
-        job: await this.queueLinkedDraft(job, job.downloadLink),
-      };
     }
     const patch: Partial<AutomationJob> = {};
     if (body.progress) {
@@ -2243,6 +2293,7 @@ export class AutomationService {
     let result;
     if (body.state) {
       result = await this.transitionJob(id, body.state, {
+        deferLinkedEvent: true,
         message: body.message,
         patch,
       });
@@ -2263,10 +2314,51 @@ export class AutomationService {
       }
     }
 
-    if (body.state === 'LINKED' && body.download_link) {
-      result = await this.queueLinkedDraft(job, body.download_link);
-    }
     return { ok: true as const, job: result };
+  }
+
+  private async finishLinked(testMode: boolean, id: string, receipt?: WorkerProgress): Promise<ReturnType<AutomationService['toJobDto']>>;
+  private async finishLinked(testMode: boolean): Promise<ReturnType<AutomationService['toJobDto']> | null>;
+  private async finishLinked(testMode: boolean, id?: string, receipt?: WorkerProgress) {
+    return this.jobRepo.manager.transaction(async manager => {
+      const repo = manager.getRepository(this.jobRepo.target);
+      const job = await repo.findOne({
+        where: {
+          ...(id ? { id } : {}),
+          state: 'LINKED',
+          idempotencyKey: testMode ? Like('test:%') : Not(Like('test:%')),
+          draftId: IsNull(),
+          progress: Raw(alias => `(${alias} ->> 'publication') IS NULL`),
+        },
+        order: { updatedAt: 'ASC', id: 'ASC' },
+        lock: { mode: 'pessimistic_write', ...(id ? {} : { onLocked: 'skip_locked' as const }) },
+      });
+      if (!job) {
+        if (!id) return null;
+        const latest = await repo.findOneBy({ id });
+        if (latest && (!receipt || (latest.archiveFileKey === receipt.archive_file_key &&
+            latest.downloadLink === receipt.download_link)) && isTest(latest) === testMode &&
+            (latest.state === 'TEST_COMPLETED' || latest.progress?.publication)) {
+          return this.toJobDto(latest);
+        }
+        throw new BadRequestException('Archive state changed');
+      }
+      if (receipt && (job.archiveFileKey !== receipt.archive_file_key ||
+          job.downloadLink !== receipt.download_link))
+        throw new ConflictException('Archive receipt mismatch');
+      const service = this.scoped(manager);
+      const link = job.downloadLink?.trim();
+      if (!link || (!testMode && (!job.archiveFileKey || !link.endsWith('get_' + job.archiveFileKey)))) {
+        return service.transitionJob(job.id, 'NEEDS_REVIEW', {
+          message: 'Archive receipt missing or inconsistent',
+          patch: { errorCode: 'archive_receipt_invalid', errorMessage: 'Verify archive link and key' },
+        });
+      }
+      // Refresh the existing status card under the same lock. Saving it from
+      // the original worker request could overwrite a concurrently built preview.
+      if (!testMode) await service.queueLiveStatus(job, {});
+      return service.queueLinkedDraft(job, link);
+    });
   }
 
   private async queueLinkedDraft(job: AutomationJob, link: string) {
