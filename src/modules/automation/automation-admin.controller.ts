@@ -91,16 +91,28 @@ export class AutomationAdminController {
     return this.automation.overview();
   }
 
+  private canCarry(req: PortalAuthedRequest): boolean {
+    const owner = String(this.config.get('AUTOMATION_SEASON_OWNER_ID') ?? '').trim();
+    return req.portalRole === 'admin' && /^[1-9]\d*$/.test(owner) &&
+      owner === req.portalTelegramUserId;
+  }
+
   @Get('season')
   @UseGuards(PortalAuthGuard)
   async season(@Req() req: PortalAuthedRequest) {
-    return { ...await this.automation.seasonBoard(), can_manage: req.portalRole === 'admin' };
+    return {
+      ...await this.automation.seasonBoard(),
+      can_manage: req.portalRole === 'admin',
+      can_carry: this.canCarry(req),
+    };
   }
 
   @Post('season')
   @UseGuards(PortalAuthGuard)
   changeSeason(@Body() body: Parameters<AutomationService['changeSeason']>[0], @Req() req: PortalAuthedRequest) {
     if (req.portalRole !== 'admin') throw new ForbiddenException();
+    if (body?.action === 'carry' && !this.canCarry(req))
+      throw new ForbiddenException('فقط مدیر تعیین‌شده می‌تواند انتقال فصل را تأیید کند.');
     return this.automation.changeSeason(body);
   }
 

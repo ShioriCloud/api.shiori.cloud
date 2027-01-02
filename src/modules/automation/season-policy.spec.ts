@@ -130,6 +130,21 @@ it('imports inactive schedule candidates without reactivating existing titles', 
   expect(service.profileRepo.save).not.toHaveBeenCalled();
 });
 
+it('requires a single configured owner for carry, never a request-supplied identity', () => {
+  const controller = Object.create(AutomationAdminController.prototype);
+  controller.automation = { changeSeason: jest.fn() };
+  const request = { portalRole: 'admin', portalTelegramUserId: '101' };
+  const body = { action: 'carry', confirmed: true, owner: '101' };
+  for (const owner of [undefined, '', '101,202', '202']) {
+    controller.config = { get: () => owner };
+    expect(() => controller.changeSeason(body, request)).toThrow();
+  }
+  expect(controller.automation.changeSeason).not.toHaveBeenCalled();
+  controller.config = { get: () => '101' };
+  controller.changeSeason(body, request);
+  expect(controller.automation.changeSeason).toHaveBeenCalledTimes(1);
+});
+
 it('restricts approvals to administrators', () => {
   const controller = Object.create(AutomationAdminController.prototype);
   controller.automation = { changeSeason: jest.fn() };
