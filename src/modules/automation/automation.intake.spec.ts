@@ -1,8 +1,10 @@
+import { currentScope } from './season-policy';
 import { AutomationService } from './automation.service';
 
 function fixture() {
-  const part = { id: 'part2', title: 'Series Part 2' };
-  const profile = { anime: part, animeId: part.id, altTitles: ['Series'], extra: { episode_search_offset: 13 } };
+  const [year, season] = currentScope().split('-');
+  const part = { id: 'part2', title: 'Series Part 2', year: +year, season, airingStatus: 'RELEASING' };
+  const profile = { anime: part, animeId: part.id, altTitles: ['Series'], extra: { episode_search_offset: 13, automation_scope: currentScope() } };
   const rows = [profile];
   const exact = [{ id: 'part1' }];
   const qb = { where: jest.fn().mockReturnThis(), getMany: async () => exact };
@@ -12,7 +14,7 @@ function fixture() {
     extractedMeta: { test_mode: true } };
   const service = Object.assign(Object.create(AutomationService.prototype), {
     animeRepo: { createQueryBuilder: () => qb },
-    profileRepo: { find: async () => rows },
+    profileRepo: { find: async () => rows, findOne: async () => profile },
     configRepo: { findOne: async () => config, save: jest.fn() },
     subRepo: { findOne: async () => sub, save: jest.fn() },
     requireAnime: async () => part, ensureProfile: jest.fn(),

@@ -27,6 +27,7 @@ function setup(state = 'ARCHIVING') {
     Object.create(AutomationService.prototype),
     {
       scoped: (): AutomationService => service,
+      checkEligibility: async () => ({ ok: true, mode: 'active' }),
       jobRepo: {
         manager: {
           transaction: (run: (manager: object) => unknown) =>

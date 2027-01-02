@@ -52,17 +52,19 @@ test('reject unsafe or ambiguous profiles', () => {
     expect(() => processing({ ...plan, ...patch })).toThrow();
 });
 
+import { currentScope } from './season-policy';
 import { AutomationService } from './automation.service';
 test('profile save and worker DTO preserve numbering, preset and existing fields', async () => {
   const service = Object.create(AutomationService.prototype);
-  service.requireAnime = async () => ({});
+  const [year, season] = currentScope().split('-');
+  service.requireAnime = async () => ({ year: +year, season, airingStatus: 'RELEASING' });
   service.ensureProfile = async () => ({ extra: { search_season: 2 } });
   service.profileRepo = { save: async (v: unknown) => v };
   const config = { ...plan, mode: 'hybrid', preset };
   const dto = await service.upsertSourceProfile('x', {
-    extra: { processing: config },
+    extra: { processing: config, automation_scope: currentScope(), automation_archived: true },
   });
-  expect(dto.extra).toEqual({ search_season: 2, processing: config });
+  expect(dto.extra).toEqual({ search_season: 2, processing: config, automation_configured: currentScope() });
   expect(dto.custom_encoding_enabled).toBe(true);
   expect(dto.handbrake_preset).toBe('Example');
   await expect(

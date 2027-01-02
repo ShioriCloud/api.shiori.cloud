@@ -1,3 +1,4 @@
+import { currentScope, seasonState, scopeParams, seasonClaimFilter } from './season-policy';
 import { processing } from './processing';
 import { subtitleArchive } from './subtitle-archive';
 import { randomUUID } from 'node:crypto';
@@ -153,9 +154,17 @@ export class AutomationService {
   // ── Overview / list ─────────────────────────────────────────────
 
   async overview() {
-    const configs = await this.configRepo.find();
-    const byStatus = (s: AutomationStatus) =>
-      configs.filter((c) => c.status === s).length;
+    const configs = await this.configRepo.createQueryBuilder('cfg')
+      .select('cfg.status', 'status')
+      .addSelect('count(*)::int', 'total')
+      .addSelect('count(*) FILTER (WHERE ' + seasonClaimFilter('cfg.anime_id') + ')::int', 'approved')
+      .setParameters(scopeParams())
+      .groupBy('cfg.status')
+      .getRawMany<{ status: AutomationStatus; total: number; approved: number }>();
+    const byStatus = (s: AutomationStatus) => {
+      const row = configs.find(c => c.status === s);
+      return (s === 'active' || s === 'manual' ? row?.approved : row?.total) ?? 0;
+    };
 
     const activeStates = WORKER_CLAIMABLE_STATES;
     const running = await this.jobRepo.count({
@@ -219,7 +228,7 @@ export class AutomationService {
       searchingStuck;
 
     return {
-      total_configured: configs.length,
+      total_configured: configs.reduce((n, c) => n + c.total, 0),
       active: byStatus('active'),
       paused: byStatus('paused'),
       manual: byStatus('manual'),
@@ -241,12 +250,73 @@ export class AutomationService {
     };
   }
 
-  /**
-   * Seed/update automation configs for titles on the Shiori weekly schedule
-   * (same eligibility as catalog airing schedule: RELEASING / NOT_YET_RELEASED
-   * with airing_weekday + weekly formats).
-   * New/disabled → active; paused/manual left unchanged.
-   */
+  async seasonBoard() {
+    const scope = currentScope();
+    const configs = await this.configRepo.find({
+      relations: { anime: true },
+      select: { animeId: true, status: true, anime: {
+        id: true, title: true, titleRomaji: true, slug: true, season: true, year: true, airingStatus: true,
+      } },
+    });
+    const profiles = await this.profileRepo.find({ select: { animeId: true, extra: true } });
+    const lookup = new Map(profiles.map(p => [p.animeId, p]));
+    return { scope, items: configs.map(c => {
+      const a = c.anime;
+      return { id: c.animeId, title: a.title || a.titleRomaji || a.slug,
+        year: a.year, season: a.season, status: c.status,
+        ...seasonState(a, lookup.get(a.id) ?? null, scope) };
+    }) };
+  }
+
+  async changeSeason(body: { scope: string; action: string; ids: string[]; confirmed?: boolean }) {
+    const scope = currentScope();
+    if (body?.scope !== scope || !Array.isArray(body.ids) || !body.ids.length ||
+        body.ids.length > 200 || new Set(body.ids).size !== body.ids.length ||
+        body.ids.some(id => typeof id !== 'string' || !isUUID(id)) ||
+        !['archive','restore','approve','carry'].includes(body.action) ||
+        body.confirmed !== true || (body.action !== 'archive' && body.ids.length !== 1))
+      throw new BadRequestException('درخواست نامعتبر است. فهرست فصل را تازه کنید.');
+    return this.serializeIntake(async service => {
+      for (const animeId of [...body.ids].sort()) {
+        const c = await service.configRepo.findOne({ where: { animeId }, lock: { mode: 'pessimistic_write' } });
+        if (!c) throw new BadRequestException('تنظیمات پیدا نشد');
+        const a = await service.requireAnime(animeId);
+        const existing = await service.profileRepo.findOne({ where: { animeId }, lock: { mode: 'pessimistic_write' } });
+        const state = seasonState(a, existing, scope);
+        const archive = body.action === 'archive';
+        const restore = body.action === 'restore';
+        if (archive ? !state.can_archive : restore ? state.stage !== 'archived' :
+            !existing || !state.has_profile || state.stage !== (body.action === 'carry' ? 'continuing' : 'profile'))
+          throw new BadRequestException('وضعیت فصل یا پروفایل تغییر کرده است. فهرست را تازه کنید.');
+        const p = existing ?? await service.ensureProfile(animeId, a);
+        const extra = { ...p.extra };
+        if (archive || restore) delete extra.automation_scope;
+        else extra.automation_scope = scope;
+        if (archive) extra.automation_archived = true;
+        else delete extra.automation_archived;
+        p.extra = extra;
+        await service.profileRepo.save(p);
+        if (archive && c.status !== 'paused') c.status = 'disabled';
+        if (!archive && !restore && c.status === 'disabled') c.status = 'active';
+        await service.configRepo.save(c);
+      }
+      return { changed: body.ids.length, scope };
+    });
+  }
+
+  private async seasonApproved(animeId: string) {
+    const [anime, profile] = await Promise.all([
+      this.requireAnime(animeId), this.profileRepo.findOne({ where: { animeId } }),
+    ]);
+    return seasonState(anime, profile).stage === 'approved';
+  }
+
+  private async requireApproved(animeId: string) {
+    if (!await this.seasonApproved(animeId))
+      throw new BadRequestException('ابتدا عنوان را در مدیریت فصل تأیید کنید.');
+  }
+
+  /** Import the schedule as inactive candidates. Never override an admin decision. */
   async syncFromWeeklySchedule() {
     // Keep in sync with anime-catalog SHIORI_WEEKLY_SCHEDULE_FORMATS
     const weeklyFormats = [
@@ -272,56 +342,23 @@ export class AutomationService {
       .getMany();
 
     let created = 0;
-    let activated = 0;
-    let skipped = 0;
-    const items: Array<{
-      anime_id: string;
-      title: string;
-      action: string;
-      status: string;
-    }> = [];
-
+    const items: {anime_id: string; title: string; action: string}[] = [];
+    const scope = currentScope();
     for (const anime of rows) {
-      let config = await this.configRepo.findOne({
-        where: { animeId: anime.id },
-      });
-      const isNew = !config;
-      if (!config) {
-        config = this.configRepo.create({
-          animeId: anime.id,
-          status: 'active',
-          triggerMode: 'subtitle',
-        });
-        created += 1;
-      } else if (config.status === 'disabled') {
-        config.status = 'active';
-        activated += 1;
-      } else {
-        skipped += 1;
-        items.push({
-          anime_id: anime.id,
-          title: anime.title,
-          action: 'unchanged',
-          status: config.status,
-        });
-        await this.ensureProfile(anime.id, anime);
-        continue;
-      }
-
-      config.updatedAt = new Date();
-      await this.configRepo.save(config);
-      await this.ensureProfile(anime.id, anime);
-      items.push({
-        anime_id: anime.id,
-        title: anime.title,
-        action: isNew ? 'created_active' : 'activated',
-        status: 'active',
-      });
+      const candidate = seasonState(anime, null, scope);
+      if (!['waiting', 'profile', 'continuing'].includes(candidate.stage)) continue;
+      const result = await this.configRepo.createQueryBuilder().insert()
+        .values({ animeId: anime.id, status: 'disabled', triggerMode: 'subtitle' })
+        .orIgnore().returning('id').execute();
+      const added = result.raw.length > 0;
+      if (added) created++;
+      items.push({ anime_id: anime.id, title: anime.title, action: added ? 'created' : 'unchanged' });
     }
-
+    const activated = 0;
+    const skipped = items.length - created;
     return {
       ok: true as const,
-      schedule_count: rows.length,
+      schedule_count: items.length,
       created,
       activated,
       skipped_preserved: skipped,
@@ -347,6 +384,8 @@ export class AutomationService {
 
     if (opts.status) {
       qb.andWhere('c.status = :status', { status: opts.status });
+      if (opts.status === 'active' || opts.status === 'manual')
+        qb.andWhere(seasonClaimFilter('c.anime_id'), scopeParams());
     }
     if (opts.q?.trim()) {
       const q = `%${opts.q.trim()}%`;
@@ -357,9 +396,15 @@ export class AutomationService {
     }
 
     const [rows, total] = await qb.getManyAndCount();
+    const profiles = rows.length ? await this.profileRepo.find({
+      where: { animeId: In(rows.map(c => c.animeId)) }, select: { animeId: true, extra: true },
+    }) : [];
+    const lookup = new Map(profiles.map(p => [p.animeId, p]));
+    const scope = currentScope();
     return {
       total,
-      items: rows.map((c) => this.toConfigDto(c, c.anime)),
+      items: rows.map(c => ({ ...this.toConfigDto(c, c.anime),
+        season_stage: seasonState(c.anime, lookup.get(c.animeId) ?? null, scope).stage })),
     };
   }
 
@@ -370,7 +415,7 @@ export class AutomationService {
       (await this.ensureConfig(animeId));
     const profile =
       (await this.profileRepo.findOne({ where: { animeId } })) ??
-      (await this.ensureProfile(animeId, anime));
+      this.profileDefaults(anime);
     return {
       anime: {
         id: anime.id,
@@ -378,7 +423,7 @@ export class AutomationService {
         title: anime.title ?? anime.titleRomaji,
         poster_url: anime.coverImage ?? anime.featuredImage ?? null,
       },
-      config: this.toConfigDto(config, anime),
+      config: { ...this.toConfigDto(config, anime), season_stage: seasonState(anime, profile).stage },
       source_profile: this.toProfileDto(profile),
       hints: await this.buildAutomationHints(animeId),
     };
@@ -432,6 +477,8 @@ export class AutomationService {
       if (!['disabled', 'active', 'paused', 'manual'].includes(s)) {
         throw new BadRequestException('invalid status');
       }
+      if ((s === 'active' || s === 'manual') && config.status !== s)
+        await this.requireApproved(animeId);
       config.status = s as AutomationStatus;
     }
     if (body.trigger_mode != null || body.triggerMode != null) {
@@ -485,6 +532,9 @@ export class AutomationService {
   async upsertSourceProfile(animeId: string, body: Record<string, unknown>) {
     const anime = await this.requireAnime(animeId);
     const profile = await this.ensureProfile(animeId, anime);
+    const stage = seasonState(anime, profile).stage;
+    if (!['approved', 'continuing', 'profile'].includes(stage))
+      throw new BadRequestException('تنظیم پروفایل پس از شروع پخش و بررسی فصل ممکن است.');
 
     const str = (a: string, b: string) =>
       body[a] !== undefined ? body[a] : body[b];
@@ -599,7 +649,9 @@ export class AutomationService {
       else delete extra.output_title;
     }
     if (body.extra && typeof body.extra === 'object') {
-      Object.assign(extra, body.extra as Record<string, unknown>);
+      for (const [key, value] of Object.entries(body.extra)) {
+        if (!key.startsWith('automation_') && key !== '__proto__') extra[key] = value;
+      }
     }
     if ('processing' in extra) {
       try {
@@ -613,6 +665,8 @@ export class AutomationService {
         throw new BadRequestException((error as Error).message);
       }
     }
+    delete extra.automation_draft;
+    extra.automation_configured = currentScope();
     // New object so TypeORM always persists jsonb changes
     profile.extra = { ...extra };
 
@@ -1012,6 +1066,8 @@ export class AutomationService {
     ) {
       throw new BadRequestException('Job is not retryable from current state');
     }
+    const eligible = await this.checkEligibility(job.animeId, Number(job.episodeNumber));
+    if (!eligible.ok) throw new BadRequestException(eligible.reason);
     job.attemptCount += 1;
     job.errorMessage = null;
     job.errorCode = null;
@@ -1111,7 +1167,8 @@ export class AutomationService {
       throw new BadRequestException('episode_number required');
     }
     await this.requireAnime(animeId);
-    await this.ensureConfig(animeId);
+    const eligible = await this.checkEligibility(animeId, episodeNumber);
+    if (!eligible.ok) throw new BadRequestException(eligible.reason);
     await this.ensureProfile(animeId);
 
     const key = `manual:${animeId}:${episodeNumber}`;
@@ -1424,6 +1481,7 @@ export class AutomationService {
       });
       if (!config || config.status !== 'disabled')
         throw new BadRequestException('Automation status changed');
+      await this.requireApproved(animeId);
       config.status = 'active';
       await this.configRepo.save(config);
       await this.ensureProfile(animeId);
@@ -2036,6 +2094,8 @@ export class AutomationService {
 
   async checkEligibility(animeId: string, episodeNumber: number) {
     const config = await this.ensureConfig(animeId);
+    if (!await this.seasonApproved(animeId))
+      return { ok: false as const, reason: 'season_pending' };
     if (config.status === 'disabled') {
       return { ok: false as const, reason: 'automation_disabled' };
     }
@@ -2115,13 +2175,17 @@ export class AutomationService {
         OR ("claimed_by" = :worker AND "claim_id" IS NULL AND ${alias} < :started))`,
       { staleBefore, worker, started },
     );
+    const animeId = Raw(column => seasonClaimFilter(column) +
+      (target ? ' AND ' + column + ' = :targetAnime' : ''), {
+        ...scopeParams(), targetAnime: target?.animeId,
+      });
     const claimed = await this.jobRepo.manager.transaction(async manager => {
       const repo = manager.getRepository(this.jobRepo.target);
       const jobs = await repo.find({
         where: [
-          { ...target, state: In(WORKER_CLAIMABLE_STATES.filter(s => s !== 'WAITING_FOR_RELEASE')), idempotencyKey, claimedAt },
+          { ...target, animeId, state: In(WORKER_CLAIMABLE_STATES.filter(s => s !== 'WAITING_FOR_RELEASE')), idempotencyKey, claimedAt },
           {
-            ...target, state: 'WAITING_FOR_RELEASE', idempotencyKey, claimedAt,
+            ...target, animeId, state: 'WAITING_FOR_RELEASE', idempotencyKey, claimedAt,
             progress: Raw(alias => `COALESCE((${alias} ->> 'nyaa_next_at')::bigint, 0) <= :due`, { due: started.getTime() }),
           },
         ],
@@ -2519,24 +2583,24 @@ export class AutomationService {
     return out;
   }
 
+  private profileDefaults(a: Anime) {
+    return this.profileRepo.create({
+      animeId: a.id,
+      canonicalTitle: a.titleRomaji || a.title,
+      extra: { automation_draft: true },
+      altTitles: this.buildDefaultAltTitles(a),
+      preferredGroups: [...AutomationService.DEFAULT_PREFERRED_GROUPS],
+      fallbackGroups: [...AutomationService.DEFAULT_FALLBACK_GROUPS],
+      preferredResolution: '1080p',
+      preferredCodec: 'hevc',
+      selectionMode: 'prefer_group',
+    });
+  }
+
   private async ensureProfile(animeId: string, anime?: Anime) {
     let profile = await this.profileRepo.findOne({ where: { animeId } });
     const a = anime ?? (await this.requireAnime(animeId));
-    if (!profile) {
-      profile = await this.profileRepo.save(
-        this.profileRepo.create({
-          animeId,
-          canonicalTitle: a.titleRomaji || a.title,
-          altTitles: this.buildDefaultAltTitles(a),
-          preferredGroups: [...AutomationService.DEFAULT_PREFERRED_GROUPS],
-          fallbackGroups: [...AutomationService.DEFAULT_FALLBACK_GROUPS],
-          preferredResolution: '1080p',
-          preferredCodec: 'hevc',
-          selectionMode: 'prefer_group',
-        }),
-      );
-      return profile;
-    }
+    if (!profile) return this.profileRepo.save(this.profileDefaults(a));
 
     // Fill thin profiles without overwriting admin-tuned fields
     let dirty = false;

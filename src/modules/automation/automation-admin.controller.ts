@@ -91,12 +91,25 @@ export class AutomationAdminController {
     return this.automation.overview();
   }
 
+  @Get('season')
+  @UseGuards(PortalAuthGuard)
+  async season(@Req() req: PortalAuthedRequest) {
+    return { ...await this.automation.seasonBoard(), can_manage: req.portalRole === 'admin' };
+  }
+
+  @Post('season')
+  @UseGuards(PortalAuthGuard)
+  changeSeason(@Body() body: Parameters<AutomationService['changeSeason']>[0], @Req() req: PortalAuthedRequest) {
+    if (req.portalRole !== 'admin') throw new ForbiddenException();
+    return this.automation.changeSeason(body);
+  }
+
   @Post('sync-from-schedule')
   @UseGuards(PortalAuthGuard)
   @ApiHeader({ name: 'x-portal-token', required: true })
   @ApiOperation({
     summary:
-      'Create/activate automation configs for anime on the weekly airing schedule',
+      'Import inactive automation configs for anime on the weekly airing schedule',
   })
   syncFromSchedule() {
     return this.automation.syncFromWeeklySchedule();
@@ -179,7 +192,7 @@ export class AutomationAdminController {
     @Param('animeId') animeId: string,
     @Body() body: Record<string, unknown>,
   ) {
-    return this.automation.upsertConfig(animeId, body ?? {});
+    return this.automation.serializeIntake(s => s.upsertConfig(animeId, body ?? {}));
   }
 
   @Put('anime/:animeId/source-profile')
@@ -190,7 +203,7 @@ export class AutomationAdminController {
     @Param('animeId') animeId: string,
     @Body() body: Record<string, unknown>,
   ) {
-    return this.automation.upsertSourceProfile(animeId, body ?? {});
+    return this.automation.serializeIntake(s => s.upsertSourceProfile(animeId, body ?? {}));
   }
 
   @Get('jobs')

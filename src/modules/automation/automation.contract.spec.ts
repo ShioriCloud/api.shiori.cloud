@@ -1,3 +1,4 @@
+import { currentScope } from './season-policy';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdtemp } from 'node:fs/promises';
@@ -394,7 +395,9 @@ async function exerciseHttp(db?: DataSource) {
     } finally {
       await runner.release();
     }
-    const anime = await db.getRepository(Anime).save({ title: 'Series' });
+    const [year, season] = currentScope().split('-');
+    const anime = await db.getRepository(Anime).save({ title: 'Series', year: +year, season, airingStatus: 'RELEASING' });
+    await db.getRepository(AnimeSourceProfile).save({ animeId: anime.id, canonicalTitle: 'Series', extra: { automation_scope: currentScope() } });
     await db
       .getRepository(AnimeAutomationConfig)
       .save({ animeId: anime.id, status: 'active' });
@@ -763,7 +766,9 @@ async function exerciseHttp(db?: DataSource) {
         msg: number,
         extension: string,
       ) => {
-        const anime = await db.getRepository(Anime).save({ title });
+        const [year, season] = currentScope().split('-');
+    const anime = await db.getRepository(Anime).save({ title: title, year: +year, season, airingStatus: 'RELEASING' });
+    await db.getRepository(AnimeSourceProfile).save({ animeId: anime.id, canonicalTitle: title, extra: { automation_scope: currentScope() } });
         await db
           .getRepository(AnimeAutomationConfig)
           .save({ animeId: anime.id, status: 'active' });
